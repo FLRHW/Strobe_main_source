@@ -73,36 +73,20 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define U_SH1000_Pin LL_GPIO_PIN_0
-#define U_SH1000_GPIO_Port GPIOA
-#define U_SH240_Pin LL_GPIO_PIN_1
-#define U_SH240_GPIO_Port GPIOA
-#define I_SH240_Pin LL_GPIO_PIN_2
-#define I_SH240_GPIO_Port GPIOA
-#define I_SH1000_Pin LL_GPIO_PIN_3
-#define I_SH1000_GPIO_Port GPIOA
-#define U_L_Pin LL_GPIO_PIN_4
-#define U_L_GPIO_Port GPIOA
-#define I_P_Pin LL_GPIO_PIN_5
-#define I_P_GPIO_Port GPIOA
-#define U_C_Pin LL_GPIO_PIN_6
-#define U_C_GPIO_Port GPIOA
-#define TP511_Pin LL_GPIO_PIN_7
-#define TP511_GPIO_Port GPIOA
-#define TP506_Pin LL_GPIO_PIN_0
-#define TP506_GPIO_Port GPIOB
+#define SUP_TX_Pin LL_GPIO_PIN_2
+#define SUP_TX_GPIO_Port GPIOA
+#define SUP_RX_Pin LL_GPIO_PIN_3
+#define SUP_RX_GPIO_Port GPIOA
+#define Mon_S1k_Pin LL_GPIO_PIN_4
+#define Mon_S1k_GPIO_Port GPIOA
+#define Mon_IL_Pin LL_GPIO_PIN_5
+#define Mon_IL_GPIO_Port GPIOA
+#define Mon_LMP_Pin LL_GPIO_PIN_6
+#define Mon_LMP_GPIO_Port GPIOA
 #define ST_LED_Pin LL_GPIO_PIN_8
 #define ST_LED_GPIO_Port GPIOA
 #define LAMP_EN_Pin LL_GPIO_PIN_11
 #define LAMP_EN_GPIO_Port GPIOA
-#define TP516_Pin LL_GPIO_PIN_12
-#define TP516_GPIO_Port GPIOA
-#define TP508_Pin LL_GPIO_PIN_3
-#define TP508_GPIO_Port GPIOB
-#define TP510_Pin LL_GPIO_PIN_4
-#define TP510_GPIO_Port GPIOB
-#define TP512_Pin LL_GPIO_PIN_5
-#define TP512_GPIO_Port GPIOB
 #define HV_TX_Pin LL_GPIO_PIN_6
 #define HV_TX_GPIO_Port GPIOB
 #define HV_RX_Pin LL_GPIO_PIN_7
