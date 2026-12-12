@@ -15,11 +15,12 @@
 #include "stm32g4xx_ll_tim.h"
 #include "stm32g4xx_ll_dma.h"
 #include "stm32g4xx_ll_usart.h"
+#include "strobe_link_hw.h"
 
 // ------------------------- 		DEFINES 		-------------------------
 
 #define LED_TOGGLE_PER		500				// Time to toggle LED status, in ms
-#define UART_TX_PER			200				// Time between subsequent UART transmissions, in ms
+#define UART_TX_PER			50				// Time between subsequent UART transmissions, in ms
 #define DURINI				20				// Default flash duration, in us
 #define DURMIN				10				// Minimum flash duration, in us
 #define DURMAX				800000			// Maximum flash duration, in us
@@ -93,17 +94,13 @@ enum ADC2Types {							// Data measured by ADC2
 
 volatile uint32_t milliseconds = 0;			// Uptime counter / general use
 
-volatile bool new_rx = false;				// Indicates the presence of new data received over UARD
 volatile bool outen = false;				// Tracks in SW the state of output signal (lamp drive) - quicker to read it than to read IOs
 volatile bool force_upd = false;			// Indicates when an update of timer parameters is requested immediately (mid cycle)
 volatile bool tick_upd = false;				// Indicates new ON/OFF times requested
 
-volatile uint16_t adc1_out[ADC1CHNUM];		// DMA dumps ADC1 readings here
 volatile uint16_t adc2_out[ADC2CHNUM];		// DMA dumps ADC2 readings here
-uint16_t adc1_bkp[ADC1CHNUM];				// Copy of latest ADC1 values - Provisional, intended to measure operating conditions from PFC board
 uint16_t adc2_bkp[ADC2CHNUM];				// Copy of latest ADC2 values - To measure on board operating conditions
 
-volatile uint8_t uart_rx_buf[RX_SIZE];		// UART RX data is stored here
 //uint8_t meas_data[RX_SIZE];
 
 int32_t param_req[PARAMS] = {DURINI, FREQINI, SUPINI};// Stores desired Flash Duration, Frequency and Supply voltage
@@ -124,26 +121,8 @@ volatile int32_t tick_h_tmp;
 
 // ------------------------- 	INTERRUPT HANDLERS 	-------------------------
 
-void uDMA1_Channel3_IRQHandler(void) {		// USART TX COMPLETE
-	if (LL_DMA_IsActiveFlag_TC3(DMA1)) {	// Confirms the interrupt is due to transfer complete and disables channel
-	    LL_DMA_ClearFlag_TC3(DMA1);
-	    LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_3);
-	}
-}
-
-void uDMA1_Channel4_IRQHandler(void) {		// USART RX
-	LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_4);	// Disables channel regardless of the interrupt trigger
-	if (LL_DMA_IsActiveFlag_TC4(DMA1)){		// If the interrupt is due to RX
-        new_rx = true;						//   sets SW flag to indicate new data received
-    	LL_DMA_ClearFlag_TC4(DMA1);
-    }
-    if (LL_DMA_IsActiveFlag_TE4(DMA1)){		// If the interrupt is due to error
-        LL_DMA_ClearFlag_TE4(DMA1);
-        									// Placeholder to handle DMA error
-    }
-	LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_4, RX_SIZE); 	// Refresh counter as it is not retained
-	LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_4);
-}
+void uDMA1_Channel3_IRQHandler(void){sw_tx_irq();}
+void uDMA1_Channel4_IRQHandler(void){sw_rx_irq(milliseconds);}
 
 void uTIM6_IRQHandler(void) {				// Currently running @ 5 kHz. Creates system time
 	static uint8_t msec_cnt = 0;
@@ -186,13 +165,6 @@ void uTIM2_IRQHandler(void) {				// Controls lamp output - temporary solution, i
 
 // ------------------------- 	OTHER FUNCTIONS		-------------------------
 
-void UART1_Transmit_DMA(uint8_t* buff, uint8_t len) {
-    LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_3);
-    LL_DMA_SetMemoryAddress(DMA1, LL_DMA_CHANNEL_3, (uint32_t)buff);
-    LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_3, len);
-    LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_3);
-}
-
 void calc_freq_dur (void) {
 	uint32_t limit_duration = LIM_PERCENT *(1000000/param_req[FREQUENCY]);	// Calculates maximum flash duration for the new requested frequency
 	if (param_req[DURATION] > limit_duration) {
@@ -212,24 +184,7 @@ void strobe_config(void) {					// Carries out general configuration for the boar
 	calc_freq_dur();
 //	LL_Init1msTick(SystemCoreClock);		// Required as auto generated code only initialises HAL system tick (due to USB relying on it)
 
-	// DMA configuration to automatically read ADC 1 conversion results	----------------------------------------------------------
-	LL_DMA_ConfigAddresses(
-	    DMA1,
-	    LL_DMA_CHANNEL_1,
-	    LL_ADC_DMA_GetRegAddr(ADC1, LL_ADC_DMA_REG_REGULAR_DATA),
-	    (uint32_t)adc1_out,
-	    LL_DMA_DIRECTION_PERIPH_TO_MEMORY
-	);
-	LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_1, ADC1CHNUM);
-	LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_1);
-
-	LL_ADC_StartCalibration(ADC1, LL_ADC_SINGLE_ENDED);	// Calibrates, enables and starts ADC
-	while (LL_ADC_IsCalibrationOnGoing(ADC1));
-	LL_mDelay(1);
-	LL_ADC_Enable(ADC1);
-	while (!LL_ADC_IsActiveFlag_ADRDY(ADC1));
-	LL_ADC_REG_StartConversion(ADC1);
-
+	// ADC1 not configured by generated main.c; defer supply acquisition.
 
 	// DMA configuration to automatically read ADC 2 conversion results	----------------------------------------------------------
 	LL_DMA_ConfigAddresses(
@@ -265,104 +220,74 @@ void strobe_config(void) {					// Carries out general configuration for the boar
 	LL_TIM_EnableCounter(TIM6);      		// Start counting
 
 
-	// DMA configuration for USART TX --------------------------------------------------------------------------------------------
-	LL_DMA_SetPeriphAddress(DMA1, LL_DMA_CHANNEL_3, (uint32_t)&USART1->TDR);
-	LL_USART_EnableDMAReq_TX(USART1);
-	LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_3);
-	LL_DMA_EnableIT_TC(DMA1, LL_DMA_CHANNEL_3);
-//	UART1_Transmit_DMA(uart_tx_buf,9);
-//	uDMA1_Channel3_IRQHandler();
-
-
-	// DMA configuration for USART RX --------------------------------------------------------------------------------------------
-	LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_4);
-    LL_DMA_ClearFlag_TC4(DMA1);				// Clear DMA transfer and error flags for channel 4
-    LL_DMA_ClearFlag_TE4(DMA1);
-    LL_DMA_ConfigAddresses(DMA1, LL_DMA_CHANNEL_4,    // Set peripheral and memory addresses and data length
-        LL_USART_DMA_GetRegAddr(USART1, LL_USART_DMA_REG_DATA_RECEIVE),
-        (uint32_t)uart_rx_buf,
-        LL_DMA_DIRECTION_PERIPH_TO_MEMORY);
-    LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_4, RX_SIZE);
-    LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_4);	    // Enable DMA channel to start reception
-    LL_USART_EnableDMAReq_RX(USART1);
-    LL_DMA_EnableIT_TC(DMA1, LL_DMA_CHANNEL_4);  // Transfer complete interrupt
-    LL_DMA_EnableIT_TE(DMA1, LL_DMA_CHANNEL_4);  // Transfer error interrupt (optional)
-
-    LL_USART_Disable(USART1);				// RESET UART (otherwise power cycle is required for proper execution)
-    LL_USART_Enable(USART1);
+    sw_hw_init();
 }
 
-bool uart_rx (void) {
-	static uint8_t sync_del;
-	uint8_t crc = 0;
-	bool rx_status = false;
-	for(uint8_t i = 0; i < RX_SIZE - 1; i++) {	// Calculates CRC on the new data
-		crc ^= uart_rx_buf[i];
-		for(uint8_t j = 0; j < 8; j++) {
-			crc = (crc & 0x80) ? (crc << 1) ^ 0x07 : (crc << 1);
-		}
-	}
-	if (crc == uart_rx_buf[RX_SIZE - 1]) {		// CRC is valid
-		rx_status = true;
-		uint32_t rxtemp;
-		for (uint8_t i = 0; i < PARAMS; i++) {	// Converts each sequence of 3 bytes into a 24 bit value
-			rxtemp = (uart_rx_buf[3 * i]) | ((uart_rx_buf[3 * i + 1]) << 8) | ((uart_rx_buf[3 * i + 2]) << 16);
-			if (rxtemp > param_max[i]) {		// Ensures data stored will not exceed specified limits
-				param_req[i] = param_max[i];
-			} else if (rxtemp < param_min[i]) {
-				param_req[i] = param_min[i];
-			} else {
-				param_req[i] = rxtemp;
-			}
-		}
-	} else {									// Wrong CRC
-		rx_status = false;
-		LL_USART_DisableDirectionRx(USART1);	// Stops reception for "sync_del" ms
-		LL_mDelay(sync_del);
-		sync_del++;								// Changes sync_del, so that in case the issue persists different waiting times will be tried
-		crc = LL_USART_ReceiveData8(USART1);	// Reads (and discards) eventual leftover data to ensure next reception starts clean
-		LL_USART_ClearFlag_ORE(USART1);
-		LL_USART_ClearFlag_NE(USART1);
-		LL_USART_ClearFlag_FE(USART1);
-		LL_USART_ClearFlag_PE(USART1);
-		LL_USART_EnableDirectionRx(USART1);
-/*		LL_USART_Disable(USART1);				// RESET UART (might be required to resume normal operation)
-	    LL_USART_Enable(USART1);
-*/
-	}
-	return (rx_status);
+static uint32_t request_boot,request_id,result_id,pending_id,configured_id;
+static uint32_t original[3],configured_width=20,configured_freq=100,configured_supply=600;
+static uint8_t request_result,limitation;
+static uint32_t pulse_generation,pulse_stamp,sim_generation;
+static bool sample_valid,settings_recent;
+static uint32_t settings_last;
+static void receive_frame(const SWFrame *f,bool changed){
+    (void)changed;
+    if(f->type!=SW_SETTINGS)return;
+    const uint8_t *p=f->p;uint32_t id=sw_get32(p),tuple[3]={sw_get32(p+8),sw_get16(p+12),sw_get16(p+14)};
+    if(!sw_boot||!f->boot||sw_get32(p+4)!=sw_boot)return;
+    if(request_boot!=f->boot){
+        request_boot=f->boot;request_id=configured_id=pending_id=0;
+    }
+    result_id=id;
+    if(!sw_settings_valid(p)){request_result=4;return;}
+    if(request_id==id){
+        if(memcmp(original,tuple,sizeof tuple)){request_result=6;return;}
+        settings_recent=true;settings_last=milliseconds;
+        request_result=pending_id==id?1:(configured_id==id?(limitation?3:2):7);return;
+    }
+    if(request_id&&(uint32_t)(id-request_id)>=0x80000000u){request_result=6;return;}
+    settings_recent=true;settings_last=milliseconds;request_id=id;
+    memcpy(original,tuple,sizeof tuple);
+    /* Preserve the original timer algorithm; atomic staging prevents the
+     * update ISR observing a partially staged tuple. */
+    uint32_t primask=__get_PRIMASK();__disable_irq();
+    for(uint8_t i=0;i<3;++i)param_req[i]=(int32_t)tuple[i];
+    calc_freq_dur();pending_id=id;request_result=1;
+    __set_PRIMASK(primask);
 }
-
-void uart_tx (void) {
-	static uint8_t uart_tx_buf[TX_SIZE];
-	uint8_t crc = 0;
-
-/*for (uint8_t i = 0; i < MEASUREMENTS; i++) {	// Increments measurements just to send random data for testing purposes
-	if ((meas[i]+= 7) > 990) meas[i]=0;
-}*/
-/*	// for testing purpose
-	meas[BUS]   = 0;
-	meas[POWER] = 0;
-	meas[IPEAK] = 0;*/
-
-	for(uint8_t i = 0; i < TX_SIZE-1; i++) {		// Calculates CRC
-		uart_tx_buf[i] = GET_BYTE(meas[i / 3], i % 3);
-		crc ^= uart_tx_buf[i];
-		for(uint8_t j = 0; j < 8; j++) {
-			crc = (crc & 0x80) ? (crc << 1) ^ 0x07 : (crc << 1);
-		}
-	}
-	uart_tx_buf[TX_SIZE-1] = crc;
-
-	if (!LL_DMA_IsEnabledChannel(DMA1, LL_DMA_CHANNEL_3)) {
-		if (LL_USART_IsActiveFlag_TC(USART1)) {	// DMA channel not active// UART transmission complete
-			UART1_Transmit_DMA(uart_tx_buf,TX_SIZE);
-		}
-	}
+static void link_loss(void){settings_recent=false;}
+static void update_configured(void){
+    uint32_t primask=__get_PRIMASK();__disable_irq();
+    if(pending_id&&!tick_upd&&!force_upd){
+        configured_id=pending_id;pending_id=0;
+        configured_width=(uint32_t)param_req[DURATION];configured_freq=(uint32_t)param_req[FREQUENCY];configured_supply=(uint32_t)param_req[SUPPLY];
+        limitation=configured_width!=original[DURATION]?1u:0u;
+        if(result_id==configured_id)request_result=limitation?3u:2u;
+    }
+    __set_PRIMASK(primask);
+}
+static void send_telemetry(uint32_t now){
+    uint8_t p[110]={0};
+    sw_put32(p,request_boot);sw_put32(p+4,result_id);sw_put32(p+8,configured_id);
+    sw_put32(p+12,configured_width);sw_put16(p+16,(uint16_t)configured_freq);sw_put16(p+18,(uint16_t)configured_supply);
+    p[20]=request_result;p[21]=limitation;p[22]=2;p[23]=15; // software generator enabled; no fault/count claim
+    uint16_t valid=0,sim=0,est=0;
+    if(sample_valid){
+        for(uint8_t i=0;i<6;++i)if(meas[i]>=0&&(uint32_t)meas[i]<=UINT32_MAX/1000u){
+            sw_put32(p+52+4u*i,(uint32_t)meas[i]*1000u);valid|=(uint16_t)(1u<<i);
+        }
+        est=valid&((1u<<POWER)|(1u<<ENERGY));
+        sw_put32(p+32,pulse_generation);sw_put32(p+36,pulse_stamp);
+    }
+    /* Synthetic fields never enter meas[] or physical control paths. */
+    const uint32_t dummy[7]={10000u,230000u,500u,600000u,100u,20u,100u};
+    for(uint8_t i=0;i<7;++i){sw_put32(p+76+4u*i,dummy[i]);sim|=(uint16_t)(1u<<(6u+i));}
+    valid|=sim;sw_put16(p+26,valid);sw_put16(p+28,sim);sw_put16(p+30,est);
+    sw_put32(p+104,sim_generation+1u);
+    if(sw_send(SW_TELEMETRY,p,now))++sim_generation;
 }
 
 void strobe_main() {
-	uint32_t LED_tog_t = 0, uart_tr_t = 0, PL1_cnt = 0;
+	uint32_t LED_tog_t = 0, uart_tr_t = 0, diag_t = 0, PL1_cnt = 0;
 	uint16_t vb_min = 4095, ip_max = 0, vc_max = 0, vb_max = 0, vco = 0;
 	LED_OFF;
 	strobe_config();
@@ -379,18 +304,14 @@ void strobe_main() {
 			//LED_TOG;
 		}
 
-		if (new_rx) {							// RX flag active
-			new_rx = false;
-			if(uart_rx() == true) {				// If received data successfully
-				calc_freq_dur();				// Updates timer
-				// calc_pwm_voltage();			// Updates voltage demand
-			}
-		}
-
-		if (milliseconds > uart_tr_t) {			// Time for new transmission
-			uart_tr_t = milliseconds + UART_TX_PER;
-			uart_tx();
-		}
+        uint32_t now=milliseconds;
+        sw_poll(now,SW_SETTINGS,receive_frame,link_loss);
+        update_configured();
+        if(settings_recent&&(uint32_t)(now-settings_last)>=1000u){settings_recent=false;}
+        if((uint32_t)(now-uart_tr_t)>=UART_TX_PER){uart_tr_t=now;send_telemetry(now);}
+        if((uint32_t)(now-diag_t)>=1000u&&!LL_DMA_IsEnabledChannel(DMA1,LL_DMA_CHANNEL_3)&&LL_USART_IsActiveFlag_TC(USART1)){
+            diag_t=now;sw_diag(now,1,1u<<3);
+        }
 
 		/*
 		U_SH1000	adc1 0
@@ -401,14 +322,6 @@ void strobe_main() {
 		I_P			adc2 1
 		U_C			adc2 2	Vc
 		*/
-
-		if (LL_ADC_IsActiveFlag_EOS(ADC1)) {		// Checks end of conversion sequence for ADC 1
-			LL_ADC_ClearFlag_EOS(ADC1);
-			for (uint8_t ch = 0; ch < ADC1CHNUM; ch++) {
-				adc1_bkp[ch] = adc1_out[ch]; // saves a copy of ADC values before allowing new ADC conversion
-			}
-			LL_ADC_REG_StartConversion(ADC1);
-		}
 
 		if (LL_ADC_IsActiveFlag_EOS(ADC2)) {		// Checks end of conversion sequence for ADC 2
 			LL_ADC_ClearFlag_EOS(ADC2);
@@ -445,6 +358,7 @@ void strobe_main() {
 							meas[ENERGY] = 0;
 						}
 						meas[POWER] = meas[ENERGY]*param_req[FREQUENCY]/100;	// Calculates power based on measured pulse energy and operating frequency
+                        sample_valid=true;++pulse_generation;pulse_stamp=milliseconds;
 						vb_min = 4095;
 						ip_max = 0;
 						vb_max = 0;
