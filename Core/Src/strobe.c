@@ -269,7 +269,7 @@ static void send_telemetry(uint32_t now){
     uint8_t p[110]={0};
     sw_put32(p,request_boot);sw_put32(p+4,result_id);sw_put32(p+8,configured_id);
     sw_put32(p+12,configured_width);sw_put16(p+16,(uint16_t)configured_freq);sw_put16(p+18,(uint16_t)configured_supply);
-    p[20]=request_result;p[21]=limitation;p[22]=2;p[23]=15; // software generator enabled; no fault/count claim
+    p[20]=request_result;p[21]=limitation;p[22]=0;p[23]=7; // configured settings only; output/fault/count reporting not validated
     uint16_t valid=0,sim=0,est=0;
     if(sample_valid){
         for(uint8_t i=0;i<6;++i)if(meas[i]>=0&&(uint32_t)meas[i]<=UINT32_MAX/1000u){
@@ -279,7 +279,8 @@ static void send_telemetry(uint32_t now){
         sw_put32(p+32,pulse_generation);sw_put32(p+36,pulse_stamp);
     }
     /* Synthetic fields never enter meas[] or physical control paths. */
-    const uint32_t dummy[7]={10000u,230000u,500u,600000u,100u,20u,100u};
+    uint32_t ramp=sim_generation%100u;
+    const uint32_t dummy[7]={10000u+ramp*100u,230000u+ramp*10u,500u+ramp,600000u+ramp*50u,100u+ramp,20u+ramp,100u+ramp};
     for(uint8_t i=0;i<7;++i){sw_put32(p+76+4u*i,dummy[i]);sim|=(uint16_t)(1u<<(6u+i));}
     valid|=sim;sw_put16(p+26,valid);sw_put16(p+28,sim);sw_put16(p+30,est);
     sw_put32(p+104,sim_generation+1u);
@@ -305,12 +306,12 @@ void strobe_main() {
 		}
 
         uint32_t now=milliseconds;
-        sw_poll(now,SW_SETTINGS,receive_frame,link_loss);
+        sw_poll(now,SW_SETTINGS,16,receive_frame,link_loss);
         update_configured();
-        if(settings_recent&&(uint32_t)(now-settings_last)>=1000u){settings_recent=false;}
+        if(settings_recent&&(uint32_t)(milliseconds-settings_last)>=1000u){settings_recent=false;sw_peer.seen=false;++sw_stats[7];}
         if((uint32_t)(now-uart_tr_t)>=UART_TX_PER){uart_tr_t=now;send_telemetry(now);}
         if((uint32_t)(now-diag_t)>=1000u&&!LL_DMA_IsEnabledChannel(DMA1,LL_DMA_CHANNEL_3)&&LL_USART_IsActiveFlag_TC(USART1)){
-            diag_t=now;sw_diag(now,1,1u<<3);
+            diag_t=now;sw_diag(now,1,0);
         }
 
 		/*
