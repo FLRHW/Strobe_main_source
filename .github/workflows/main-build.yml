@@ -50,6 +50,8 @@ jobs:
           "$RUNNER_TEMP/test-main"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_strobe_wire.c -o "$RUNNER_TEMP/test-wire"
           "$RUNNER_TEMP/test-wire"
+          gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_strobe_request.c -o "$RUNNER_TEMP/test-request"
+          "$RUNNER_TEMP/test-request"
 
       - name: Install pinned Arm GNU Toolchain
         shell: bash

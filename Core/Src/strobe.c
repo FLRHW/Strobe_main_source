@@ -16,6 +16,7 @@
 #include "stm32g4xx_ll_dma.h"
 #include "stm32g4xx_ll_usart.h"
 #include "strobe_link_hw.h"
+#include "strobe_request.h"
 
 // ------------------------- 		DEFINES 		-------------------------
 
@@ -195,15 +196,24 @@ void strobe_config(void) {					// Carries out general configuration for the boar
 	    LL_DMA_DIRECTION_PERIPH_TO_MEMORY
 	);
 	LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_2, ADC2CHNUM);
+    LL_DMA_DisableIT_TC(DMA1,LL_DMA_CHANNEL_2);
+    LL_DMA_DisableIT_HT(DMA1,LL_DMA_CHANNEL_2);
+    LL_DMA_DisableIT_TE(DMA1,LL_DMA_CHANNEL_2);
+    LL_DMA_ClearFlag_GI2(DMA1);
 	LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_2);
 
+    LL_mDelay(1);
 	LL_ADC_StartCalibration(ADC2, LL_ADC_SINGLE_ENDED);	// Calibrates, enables and starts ADC
 	while (LL_ADC_IsCalibrationOnGoing(ADC2));
 	LL_mDelay(1);
 	LL_ADC_Enable(ADC2);
 	while (!LL_ADC_IsActiveFlag_ADRDY(ADC2));
+    LL_ADC_ClearFlag_EOS(ADC2);
+    LL_ADC_ClearFlag_OVR(ADC2);
 	LL_ADC_REG_StartConversion(ADC2);
 
+
+    sw_hw_init();
 
 	// Timer 2 configuration --------------------------------------------------------------------------------------------
 	LAMP_OFF;
@@ -220,56 +230,37 @@ void strobe_config(void) {					// Carries out general configuration for the boar
 	LL_TIM_EnableCounter(TIM6);      		// Start counting
 
 
-    sw_hw_init();
+
 }
 
-static uint32_t request_boot,request_id,result_id,pending_id,configured_id;
-static uint32_t original[3],configured_width=20,configured_freq=100,configured_supply=600;
-static uint8_t request_result,limitation;
+static SWRequest request=SW_REQUEST_INITIAL;
 static uint32_t pulse_generation,pulse_stamp,sim_generation;
 static bool sample_valid,settings_recent;
 static uint32_t settings_last;
+static void update_configured(void){
+    uint32_t primask=__get_PRIMASK();__disable_irq();
+    if(request.pending&&!tick_upd&&!force_upd){
+        uint32_t tuple[3]={(uint32_t)param_req[DURATION],(uint32_t)param_req[FREQUENCY],(uint32_t)param_req[SUPPLY]};
+        sw_request_configured(&request,tuple);
+    }
+    __set_PRIMASK(primask);
+}
 static void receive_frame(const SWFrame *f,bool changed){
     (void)changed;
-    if(f->type!=SW_SETTINGS)return;
-    const uint8_t *p=f->p;uint32_t id=sw_get32(p),tuple[3]={sw_get32(p+8),sw_get16(p+12),sw_get16(p+14)};
-    if(!sw_boot||!f->boot||sw_get32(p+4)!=sw_boot)return;
-    if(request_boot!=f->boot){
-        request_boot=f->boot;request_id=configured_id=pending_id=0;
-    }
-    result_id=id;
-    if(!sw_settings_valid(p)){request_result=4;return;}
-    if(request_id==id){
-        if(memcmp(original,tuple,sizeof tuple)){request_result=6;return;}
-        settings_recent=true;settings_last=milliseconds;
-        request_result=pending_id==id?1:(configured_id==id?(limitation?3:2):7);return;
-    }
-    if(request_id&&(uint32_t)(id-request_id)>=0x80000000u){request_result=6;return;}
-    settings_recent=true;settings_last=milliseconds;request_id=id;
-    memcpy(original,tuple,sizeof tuple);
-    /* Preserve the original timer algorithm; atomic staging prevents the
-     * update ISR observing a partially staged tuple. */
+    update_configured();
+    uint8_t action=sw_request(&request,sw_boot,f);
+    if(action!=SR_STAGE&&action!=SR_HEARTBEAT)return;
+    settings_recent=true;settings_last=milliseconds;
+    if(action==SR_HEARTBEAT)return;
     uint32_t primask=__get_PRIMASK();__disable_irq();
-    for(uint8_t i=0;i<3;++i)param_req[i]=(int32_t)tuple[i];
-    calc_freq_dur();pending_id=id;request_result=1;
+    for(uint8_t i=0;i<3;++i)param_req[i]=(int32_t)request.original[i];
+    calc_freq_dur();
     __set_PRIMASK(primask);
 }
 static void link_loss(void){settings_recent=false;}
-static void update_configured(void){
-    uint32_t primask=__get_PRIMASK();__disable_irq();
-    if(pending_id&&!tick_upd&&!force_upd){
-        configured_id=pending_id;pending_id=0;
-        configured_width=(uint32_t)param_req[DURATION];configured_freq=(uint32_t)param_req[FREQUENCY];configured_supply=(uint32_t)param_req[SUPPLY];
-        limitation=configured_width!=original[DURATION]?1u:0u;
-        if(result_id==configured_id)request_result=limitation?3u:2u;
-    }
-    __set_PRIMASK(primask);
-}
 static void send_telemetry(uint32_t now){
     uint8_t p[110]={0};
-    sw_put32(p,request_boot);sw_put32(p+4,result_id);sw_put32(p+8,configured_id);
-    sw_put32(p+12,configured_width);sw_put16(p+16,(uint16_t)configured_freq);sw_put16(p+18,(uint16_t)configured_supply);
-    p[20]=request_result;p[21]=limitation;p[22]=0;p[23]=7; // configured settings only; output/fault/count reporting not validated
+    sw_request_report(&request,p);
     uint16_t valid=0,sim=0,est=0;
     if(sample_valid){
         for(uint8_t i=0;i<6;++i)if(meas[i]>=0&&(uint32_t)meas[i]<=UINT32_MAX/1000u){
@@ -305,14 +296,6 @@ void strobe_main() {
 			//LED_TOG;
 		}
 
-        uint32_t now=milliseconds;
-        sw_poll(now,SW_SETTINGS,16,receive_frame,link_loss);
-        update_configured();
-        if(settings_recent&&(uint32_t)(milliseconds-settings_last)>=1000u){settings_recent=false;sw_peer.seen=false;++sw_stats[7];}
-        if((uint32_t)(now-uart_tr_t)>=UART_TX_PER){uart_tr_t=now;send_telemetry(now);}
-        if((uint32_t)(now-diag_t)>=1000u&&!LL_DMA_IsEnabledChannel(DMA1,LL_DMA_CHANNEL_3)&&LL_USART_IsActiveFlag_TC(USART1)){
-            diag_t=now;sw_diag(now,1,0);
-        }
 
 		/*
 		U_SH1000	adc1 0
@@ -324,8 +307,11 @@ void strobe_main() {
 		U_C			adc2 2	Vc
 		*/
 
-		if (LL_ADC_IsActiveFlag_EOS(ADC2)) {		// Checks end of conversion sequence for ADC 2
-			LL_ADC_ClearFlag_EOS(ADC2);
+		if(LL_DMA_IsActiveFlag_TE2(DMA1)||LL_ADC_IsActiveFlag_OVR(ADC2)) sample_valid=false;
+        if (LL_ADC_IsActiveFlag_EOS(ADC2)&&LL_DMA_IsActiveFlag_TC2(DMA1)&&!LL_DMA_IsActiveFlag_TE2(DMA1)) {		// Checks end of conversion sequence for ADC 2
+			__DMB();
+            LL_DMA_ClearFlag_GI2(DMA1);
+            LL_ADC_ClearFlag_EOS(ADC2);
 			for (uint8_t ch = 0; ch < ADC2CHNUM; ch++) {
 				adc2_bkp[ch] = adc2_out[ch]; // saves a copy of ADC values before allowing new ADC conversion
 			}
@@ -359,7 +345,7 @@ void strobe_main() {
 							meas[ENERGY] = 0;
 						}
 						meas[POWER] = meas[ENERGY]*param_req[FREQUENCY]/100;	// Calculates power based on measured pulse energy and operating frequency
-                        sample_valid=true;++pulse_generation;pulse_stamp=milliseconds;
+                        sample_valid=!LL_ADC_IsActiveFlag_OVR(ADC2);++pulse_generation;pulse_stamp=milliseconds;
 						vb_min = 4095;
 						ip_max = 0;
 						vb_max = 0;
@@ -385,6 +371,15 @@ void strobe_main() {
 
 			}
 		}
+        uint32_t now=milliseconds;
+        sw_poll(now,SW_SETTINGS,16,receive_frame,link_loss);
+        update_configured();
+        if(settings_recent&&(uint32_t)(milliseconds-settings_last)>=1000u){settings_recent=false;sw_peer.seen=false;++sw_stats[7];}
+        if(!outen&&cycle==PL2&&(uint32_t)(now-uart_tr_t)>=UART_TX_PER){uart_tr_t=now;send_telemetry(now);}
+        if(!outen&&cycle==PL2&&(uint32_t)(now-diag_t)>=1000u&&!LL_DMA_IsEnabledChannel(DMA1,LL_DMA_CHANNEL_3)&&LL_USART_IsActiveFlag_TC(USART1)){
+            diag_t=now;sw_diag(now,1,0);
+        }
+
 	}
 }
 
