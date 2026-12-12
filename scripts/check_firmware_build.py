@@ -20,7 +20,7 @@ INCLUDES = [
 ]
 COMMON = ['-mcpu=cortex-m4', '-mfpu=fpv4-sp-d16', '-mfloat-abi=hard',
           '-mthumb', '--specs=nano.specs']
-DEFINES = ['-DDEBUG', '-DSTM32G431xx', '-DUSE_FULL_LL_DRIVER']
+DEFINES = ['-DDEBUG', '-DSTM32G431xx', '-DUSE_FULL_LL_DRIVER', '-DHSE_VALUE=20000000', '-DHSE_STARTUP_TIMEOUT=100', '-DLSE_STARTUP_TIMEOUT=5000', '-DLSE_VALUE=32768', '-DEXTERNAL_CLOCK_VALUE=12288000', '-DHSI_VALUE=16000000', '-DLSI_VALUE=32000', '-DVDD_VALUE=3300', '-DPREFETCH_ENABLE=0', '-DINSTRUCTION_CACHE_ENABLE=1', '-DDATA_CACHE_ENABLE=1']
 CFLAGS = ['-std=gnu11', '-g3', '-ffunction-sections', '-fdata-sections',
           '-Wall', '-fstack-usage']
 
