@@ -1,0 +1,122 @@
+# Inter-board protocol — fixed-layout draft A
+2026-12-12. Proposed byte-level contract, NOT frozen or implemented. Supersedes illustrative packet size in INTERFACE_PLAN.md. Review before coding. Intermediate main retains existing real output/control and genuine measurements; additional fields may be simulated, never used by physical control/protection. No new arm/disarm semantics enabled in this increment. Existing main automatic-start/link-loss limitations and S26 remain open.
+
+## 1. Transport
+USART1, 115200 baud, 8N1, full duplex, no flow control. Main telemetry nominal 50 ms (20 Hz), HMI settings 100 ms (10 Hz), diagnostics 1000 ms both directions. No negotiation, legacy autodetection or new-mode probes to legacy hardware. Explicit paired firmware migration with HV isolated/discharged and verified safe, independent inhibit. U81 ISO6741DWR rated 50 Mbps; actual link still needs test. All integers unsigned little-endian; offsets zero-based, no native C structs on wire. All reserved bits/bytes transmit zero; unknown reserved receive bits ignored unless explicitly required for a command. CRC detects corruption, not authentication or safety.
+
+Decoded frame: 12-byte common header, fixed payload, 2-byte CRC. COBS encode entire decoded frame (standard Consistent Overhead Byte Stuffing, zero-free encoding); append 0x00 delimiter. No extra sync, escaping, length-dependent allocation or CRC table required. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, refin=false, refout=false, xorout=0); CRC over header+payload before COBS, appended low byte then high. ASCII 123456789 -> 0x29B1. Encoded maximum 128 bytes including delimiter (largest decoded frame below 254 bytes, COBS adds exactly one overhead byte plus delimiter). Empty delimiter ignored; malformed COBS, oversize, bad CRC, wrong type/direction/length discarded entirely; resume at next delimiter. Discard partial frame on explicit RX loss or >25 ms inter-byte gap, resynchronise at delimiter. Never parse partial requests or invoke application from IRQ. RX DMA/queue bounded, immutable completed TX buffer until DMA/UART finished; no blocking recovery or dynamic allocation. Track errors separately. Use wrap-safe scheduling and drop missed TX opportunities instead of bursts.
+
+| Header offset | Type | Field |
+|---:|---|---|
+| 0 | u8 | Message format ID (below; new ID for incompatible layout) |
+| 1 | u8 | Payload length in bytes (exact for known ID) |
+| 2 | u16 | Sender packet sequence, shared across its message types, increments per actually transmitted frame, wraps |
+| 4 | u32 | Sender uptime_ms, wraps ~49.7 days |
+| 8 | u32 | Sender boot token, nonzero if reliably generated; 0 means unknown |
+
+Boot token is a correlation aid, not authentication. Prefer a fresh nonzero random boot token from verified MCU entropy facility if available; no assumption the MCU supports it, no flash writes solely for tokens. If reliable token unavailable use 0 and mark session identity unverified; on receiver reset, detected peer boot-token/uptime reset, link timeout or loss, clear prior acknowledgement and sequence baseline and require fresh valid exchange. Uptime forward progression tested modulo 2^32; do not treat normal rollover as reset. With unknown/repeated token cannot guarantee detection of every rapid reboot; this is explicitly not sufficient for future arm authority. Validate actual token source and reset semantics before freeze; no future active control until robust session/authority design separately validated. CRC/seq do not prevent replay. Sequence delta modulo 65536: 1 normal, 0 duplicate, 2..32767 observed gaps delta-1, >=32768 out-of-order/ambiguous discard and count; rebaseline after confirmed reset/loss/timeout; no missing-packet count across resets. First valid frame establishes baseline. Track observed gaps, not physical missed pulses. No retry queue; periodic latest snapshots.
+
+## 2. Message IDs and sizes
+| ID | Direction | Payload B | Decoded B | Wire B incl delimiter | Rate |
+|---|---|---:|---:|---:|---|
+| 0x31 SETTINGS | HMI -> main | 16 | 30 | 32 | 10 Hz |
+| 0x32 TELEMETRY | main -> HMI | 110 | 124 | 126 | 20 Hz |
+| 0x33 DIAGNOSTICS | both | 40 | 54 | 56 | 1 Hz each |
+| 0x34 CONTROL_RESERVED | neither in current build | 12 | 26 | 28 | never transmitted |
+
+No standalone protocol version field or negotiation; type IDs identify exact layouts. Unknown types ignored and counted. Maximum 128 wire bytes; receiver accepts only listed active lengths. Reserved control layout described solely for forward planning, not an executable operation.
+
+## 3. SETTINGS payload (16 bytes)
+All following offsets are payload-relative (add 12 for decoded frame).
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 | request_id (1..0xFFFFFFFF, 0 reserved; increment on committed HMI tuple change, skip 0) |
+| 4 | u32 | target_main_boot_token (echo observed token, 0 only if unknown) |
+| 8 | u32 | requested_width_us (10..800000) |
+| 12 | u16 | requested_frequency_cHz (5..20000) |
+| 14 | u16 | requested_supply_V (400..1000) |
+
+Retain existing defaults 20 us/100 cHz/600 V, current bounds and legacy output behavior pending reviewed migration. HMI sends requests only after observing compatible main telemetry; repeat unchanged tuple/ID as heartbeat; no automatic preset restore. On observed main reboot re-establish exchange, not auto-arm. Main validates all fields and complete packet before changing any setting, reject out-of-range tuple atomically rather than legacy per-field clipping (intentional proposed change for malformed requests; legal HMI requests unaffected). Require target token match if nonzero; if main has known token reject target=0. On duplicate request ID within same peer session, same tuple idempotent, different tuple invalid. No repeated forced timer update just for heartbeat; confirm legacy physical timing regression. Request_id serial order modulo 2^32, zero skipped; stale IDs rejected; on confirmed new peer session reset request tracking. New tuple accepted and configured at appropriate existing timer update boundary; separate pending vs configured, no implied physical measurement. Rejected request leaves prior settings unchanged. Explicitly review new request timing and loss behavior before integration; legacy automatic startup/output continuation are not solved by this protocol.
+
+## 4. TELEMETRY payload (110 bytes)
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 | acknowledged_hmi_boot_token (0 unknown/no peer) |
+| 4 | u32 | result_request_id (0 no result) |
+| 8 | u32 | configured_request_id (0 not attributable to current HMI session) |
+| 12 | u32 | configured_width_us |
+| 16 | u16 | configured_frequency_cHz |
+| 18 | u16 | accepted_supply_demand_V (not actual output voltage) |
+| 20 | u8 | request_result |
+| 21 | u8 | limitation_flags |
+| 22 | u8 | output_state |
+| 23 | u8 | state_valid_flags |
+| 24 | u16 | fault_flags |
+| 26 | u16 | measurement_valid_mask |
+| 28 | u16 | measurement_simulated_mask |
+| 30 | u16 | measurement_estimated_mask |
+| 32 | u32 | pulse_group_generation |
+| 36 | u32 | pulse_group_timestamp_ms |
+| 40 | u32 | supply_group_generation |
+| 44 | u32 | supply_group_timestamp_ms |
+| 48 | u32 | pulse_counter |
+| 52 | u32[13] | measurement values, order below |
+| 104 | u32 | simulated_generation |
+| 108 | u16 | reserved, zero |
+
+### Measurement values (13 u32 fields)
+| Bit/index | Payload offset | Name | Unit per count | Group | Current real availability |
+|---:|---:|---|---|---|---|
+| 0 | 52 | BUS pre-pulse | mV | pulse | Existing ADC-derived V |
+| 1 | 56 | POWER discharge estimate | mW | pulse | Existing estimated W |
+| 2 | 60 | IPEAK sampled maximum | mA | pulse | Existing ADC-derived A |
+| 3 | 64 | ENERGY discharge estimate | mJ | pulse | Existing estimated J |
+| 4 | 68 | BRES post-pulse | mV | pulse | Existing ADC-derived V |
+| 5 | 72 | VCOL on-pulse sampled max | mV | pulse | Existing ADC-derived V |
+| 6 | 76 | VCOL off-pulse sampled max | mV | pulse | tracked internally; validate before real |
+| 7 | 80 | Supply input voltage | mV | supply | future |
+| 8 | 84 | Supply input current | mA | supply | future |
+| 9 | 88 | Supply output voltage | mV | supply | future |
+| 10 | 92 | Supply output current | mA | supply | future |
+| 11 | 96 | Actual measured pulse width | us | pulse | future |
+| 12 | 100 | Actual measured repetition frequency | cHz | pulse | future |
+
+All unsigned nonnegative; 32-bit max 4294967295 counts. mV/mA/mW/mJ permit later finer acquisition without layout changes; intermediate existing integer V/A/W/J multiplied by 1000 using checked arithmetic; no claim of finer accuracy/resolution. Existing POWER/ENERGY retain estimated provenance and current calculation until separately refined. Actual timing not timer demand; supply actual not BUS or demand substitute. Do not silently saturate values to display limits; invalid on conversion overflow, distinguish display overrange. Unknown values zero on wire but validity bit clear. Bits13..15 reserved. Valid bit means sample available and representable, not calibrated accuracy. Simulated and estimated masks subset of valid, may overlap; never mark dummy as real. Genuine measured or estimated fields separate from synthetic; existing real fields cannot be overwritten by dummy. HMI labels SIM/EST, USB/history preserves masks; dummy excluded from real statistics and lifetime totals. Invalid mask inconsistency rejects telemetry. Actual output/fault/ack fields not simulated in operational intermediate build.
+
+Pulse/supply group generation increments once per new coherent genuine group acquisition, not every packet; timestamp is sender uptime at acquisition completion (wrap-safe). Unavailable group has no valid genuine bits; generation/timestamp ignored. All valid genuine fields in a group must correspond to same snapshot; future independently measured field that cannot meet grouping requires explicit semantics review. Pulse derived estimates share generation; repeated snapshots not new pulses. Simulated_generation increments on new synthetic snapshot; synthetic data uses frame uptime for scenario/history time, not real group acquisition timestamp. Zero generation is legitimate after wrap; valid mask decides presence. Pulse counter is count of completed main drive pulses since boot, NOT confirmed optical flashes; valid flag required, wrap modulo 2^32, never add simulated counts to real lifetime. Intermediate may leave new counter unavailable until reliably implemented. Stale link at 1000 ms without valid compatible frames; separate last telemetry age and acquisition age. Pulse sample may legitimately remain unchanged at 0.05 Hz; do not apply 1s link timeout to pulse acquisition. Show sample age; supply acquisition freshness threshold and optional per-field age limits to be agreed with acquisition implementation; no stale data treated as new. Graph history stores timestamped genuine/synthetic separately, gap on link loss, no repeated pulse samples counted in statistics.
+
+### Request result enum
+0 NONE, 1 PENDING (validated, not yet configured), 2 CONFIGURED, 3 CONFIGURED_LIMITED, 4 REJECTED_RANGE, 5 REJECTED_SESSION, 6 REJECTED_ID, 7 REJECTED_STATE, 8 UNSUPPORTED. Other values unknown, do not infer success. result_request_id identifies latest processed request; configured_request_id identifies tuple currently configured, may differ if pending/rejected. Configured tuple valid flags independent of result. ACK only when echoed HMI boot token and matching request ID, fresh peer session and expected tuple/result; when boot token unknown do not claim robust reboot-proof correlation. Width limiting reason bit0 existing width limit, bit1 frequency limitation reserved for future validated implementation, bit2 supply limitation reserved; bits3..7 reserved. HMI original request retained; no actual pulse measurement inferred from configured result.
+
+### State fields
+output_state: 0 UNKNOWN, 1 OUTPUT_DISABLED (main reports software-disabled), 2 OUTPUT_ENABLED (pulse generator enabled, not instantaneous drive level), 3 FAULT_INHIBITED. These are software-reported states, never proof of electrical safety. Intermediate reports only state it can substantiate; unsupported state UNKNOWN.
+state_valid_flags: bit0 configured width valid; bit1 configured freq valid; bit2 accepted supply demand valid; bit3 output state valid; bit4 fault monitoring/report valid; bit5 pulse counter valid; bits6..7 reserved. If state/fault not valid, state UNKNOWN/fault flags zero, not no-fault indication. fault_flags provisional assignments: bit0 collector overvoltage, bit1 overcurrent, bit2 bus overvoltage, bit3 bus undervoltage, bit4 supply fault, bit5 link-loss inhibit, bit6 internal fault, bits7..15 reserved. Fault bit only asserted by actual implemented monitoring; no simulated hardware fault in intermediate. Fault-valid means supported reporting, not coverage of every possible fault; capability/production validation needed. No arm, disarm or clear-fault actions implemented by this draft.
+
+## 5. DIAGNOSTICS payload (40 bytes, both directions)
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u8 | firmware_major |
+| 1 | u8 | firmware_minor |
+| 2 | u8 | firmware_patch |
+| 3 | u8 | build_flags: bit0 development dummy capability present, bit1 host simulator, bit2 reset cause valid; others reserved |
+| 4 | u16 | capabilities |
+| 6 | u16 | reset_cause bitmask |
+| 8 | u32 | accepted valid RX frame count |
+| 12 | u32 | CRC failures |
+| 16 | u32 | COBS/framing/oversize errors |
+| 20 | u32 | length/type/direction errors |
+| 24 | u32 | UART/DMA/queue loss events |
+| 28 | u32 | observed sequence gaps |
+| 32 | u32 | duplicates/out-of-order frames |
+| 36 | u32 | link timeout transitions |
+
+All counters since local boot, unsigned wrap; count categories once per rejected frame where applicable; transport loss events not exact bytes. Known type with wrong direction/length count length/type; CRC valid and known layout then application rejection not a framing error. Capabilities bits: 0 explicit arm/disarm implemented, 1 fault reset implemented, 2 adjustable physical supply control implemented, 3 actual output state reporting implemented, 4 actual fault reporting implemented, 5 real completed-drive-pulse counter implemented; 6..15 reserved. Set only for implemented and validated functionality, not dummy values; HMI UI also requires fresh valid status. HMI sender capabilities zero initially (main-oriented bits), local version shown directly. reset_cause bits0 power/brownout, 1 external reset pin, 2 software reset, 3 independent watchdog, 4 window watchdog, 5 low-power reset; multiple possible, reserved remaining; validity flag needed. Diagnostics optional for display; does not authorize operation or prove safety.
+
+## 6. CONTROL_RESERVED payload (12 bytes)
+Reserved ID 0x34, never transmitted or dispatched in intermediate firmware. Proposed fields offset0 u32 target main boot token, 4 u32 transaction ID, 8 u8 opcode (all values currently unassigned), 9..11 reserved zero. Reject/ignore without side effect. Do not implement actual control actions until main-owned preconditions, authority, replay/session and ack semantics independently specified and validated; allocate new ID if layout changes. No dynamic TLV or waveform parser. Optical/temperature/waveform extensions deferred; new ID only when needed.
+
+## 7. Bandwidth and resources
+At 115200 8N1 = 11520 B/s/direction. Main TX 126*20+56=2576 B/s =22.36%, 126-byte packet 10.94 ms; HMI TX 32*10+56=376 B/s =3.26%. At 50 Hz main TX 6356 B/s =55.17%. Both directions independent, not added against one capacity. Keep 20 Hz initially. Static buffers sized from max frame, e.g. 128-byte decoded/encoded staging and bounded RX circular DMA; exact RAM/flash only after measured builds. No parallel legacy stack in new mode. HMI display up to 10 Hz, graph/history 2–5 Hz, USB up to telemetry rate; avoid full redraw each frame. Firmware memory baseline HMI 50752/63488 app flash and 19352/32768 SRAM; main build size unknown. Proposed font reduction separate.
+
+## 8. Conformance and freeze
+Before implementation agree group semantics, units, result/flags, boot token source/fallback and stale policy. Golden vectors in separate portable test source (CRC check above plus full COBS frame vectors to be generated from exact draft), cross-codec tests both directions, known lengths, min/max and overflow, malformed/zero/truncated/extra/corrupt frames, unknown type, loss/resync, duplicate/wrap/reboot/timeout, invalid mask, unsupported control, no side effects on rejected requests, genuine vs dummy separation, legacy physical control/measurement regression. Host simulator first; ARM exact compile/link/size both repos with zero generated binary commits/uploads; isolated bench before freeze. No claim of physical output safety or compatibility before verification.
