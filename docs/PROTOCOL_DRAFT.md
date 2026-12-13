@@ -1,8 +1,16 @@
-# Inter-board protocol — fixed-layout draft A
+# Inter-board protocol — fixed-layout draft B (implemented, not frozen)
 
-## 2026-12-13 — owner requirement: main-owned capacitance (proposed draft B, not implemented)
+## 2026-12-13 — Draft B capacitance firmware integrated (offline acceptance only)
 
-Owner clarified that the main board must know the configured physical discharge-bank capacitance for its own energy/power estimates and possible future refined protection. This supersedes the earlier H56 HMI-only calculation/no-TX plan. Incorporate into both firmware candidates and protocol conformance tests BEFORE paired bench acceptance and interface freeze. Draft A remains the currently built wire contract, not the proposed revised contract.
+Exact tested sources: main 4d0e7f79ff52d06ceb260c3d72bb75c60951b55e, HMI 69c8655b2850a57d1b3e372968c7c2fb6bd54c6a. Both dev2-check/capacitance candidates passed native regression and pinned ARM compile/link/size, then fast-forwarded to dev2 using the prior head as lease. Main CI https://github.com/FLRHW/Strobe_main_source/actions/runs/49094929916 : FLASH 20,952/65,536 B (31.97%, 44,584 free, +988 vs A); SRAM 3,600/32,768 B (10.99%, +16). HMI CI https://github.com/FLRHW/Strobe_HMI_source/actions/runs/49094998971 : FLASH 53,508/63,488 B (84.28%, 9,980 free, +764); SRAM 20,344/32,768 B (62.08%, +8). HMI calibration page no ELF load overlap. Static RAM not peak stack. Shared codec, hardware transport and shared wire-test blob hashes identical between repos. No font cuts or generated binaries.
+
+Owner range 1–60000 uF, integer, 400 uF nominal default. Exactly two capacitance fields, SETTINGS format 0x35 18 B payload/34 B wire, TELEMETRY format 0x36 110 B payload/126 B wire, offset 108 configured uF; DIAG unchanged. Main validates transaction, calculates mJ/mW with checked 64-bit intermediates, invalidates stale estimates after accepted cap change, rejects invalid voltage ordering or unrepresentable power; cap-only change does not restage physical timer. Bit6 capacitance available, bit7 main has accepted an HMI configuration (may be default, NOT physical confirmation). No added protection or output changes. HMI SET CAP REQ opens integer keypad, lock applies, CAP MAIN/ACK reflects available main value and matching accepted setting. HMI-only reset adopts first main config before TX unless already edited; both reset returns to 400 uF; main-only reset gets HMI's retained runtime request. No NVM capacitance persistence yet; future implementation needs review. Raw mJ/mW kept in snapshot, existing display whole J/W resolution and legacy HMI1 clipped integer values retained, display overrange for POWER/ENERGY. UI rendering, timing, acquisition and reset behavior not bench tested. Native tests cover range ends/invalid values, lock, duplicate transaction, wire golden vector, arithmetic at extremes and power overflow. Full host simulator still pending. Do not mix protocol A/B or legacy boards. No energized testing; HV isolated/discharged verified safe, independent physical inhibit, unresolved S26/startup/link loss. Next M04 and joint isolated acceptance before interface freeze; retain existing safety review requirements. No new safety claims.
+
+---
+
+## 2026-12-13 — owner requirement: main-owned capacitance (historical design decision)
+
+Owner clarified that the main board must know the configured physical discharge-bank capacitance for its own energy/power estimates and possible future refined protection. This supersedes the earlier H56 HMI-only calculation/no-TX plan. Incorporate into both firmware candidates and protocol conformance tests BEFORE paired bench acceptance and interface freeze. Draft A was the previous built wire contract; draft B supersedes it.
 
 Proposed compact extension: u16 capacitance in uF, 1 uF resolution; nonzero representable values are not an approved physical range. Owner-approved initial configuration range 1–60000 uF inclusive; not a validated protection range. New incompatible SETTINGS and TELEMETRY format IDs (proposed 0x35/0x36), no parallel compatibility parser. SETTINGS append requested_capacitance_uF at offset 16, payload 18, wire 34 B. TELEMETRY reuse reserved offset 108 for configured_capacitance_uF, payload remains 110, wire remains 126 B. Owner explicitly declined a separate per-sample capacitance field on 2026-12-13 because capacitance changes are infrequent. DIAGNOSTICS unchanged; maximum wire buffer remains 128 B. Main TX 2576 B/s (22.36%), HMI 396 B/s (3.44%). Proposed state-valid bit6 configured capacitance available, bit7 accepted HMI configuration rather than local nominal fallback (not physical verification).
 
@@ -11,7 +19,7 @@ Main owns accepted configuration and energy/power estimates; HMI requests and di
 Next: revise layouts/vectors and both firmware models, main estimate handling, HMI configuration/ACK and staged UI, boundary/invalid/duplicate/reset and estimate invalidation tests, exact native and ARM compile/link/size checks, then host and isolated joint bench conformance. Documentation-only decision; draft A CI does not validate draft B.
 
 ---
-2026-12-12. Proposed byte-level contract, NOT frozen or implemented. Supersedes illustrative packet size in INTERFACE_PLAN.md. Review before coding. Intermediate main retains existing real output/control and genuine measurements; additional fields may be simulated, never used by physical control/protection. No new arm/disarm semantics enabled in this increment. Existing main automatic-start/link-loss limitations and S26 remain open.
+2026-12-13. Draft B byte-level contract implemented and offline tested, NOT frozen or hardware validated. Supersedes illustrative packet size in INTERFACE_PLAN.md. Review before coding. Intermediate main retains existing real output/control and genuine measurements; additional fields may be simulated, never used by physical control/protection. No new arm/disarm semantics enabled in this increment. Existing main automatic-start/link-loss limitations and S26 remain open.
 
 ## 1. Transport
 USART1, 115200 baud, 8N1, full duplex, no flow control. Main telemetry nominal 50 ms (20 Hz), HMI settings 100 ms (10 Hz), diagnostics 1000 ms both directions. No negotiation, legacy autodetection or new-mode probes to legacy hardware. Explicit paired firmware migration with HV isolated/discharged and verified safe, independent inhibit. U81 ISO6741DWR rated 50 Mbps; actual link still needs test. All integers unsigned little-endian; offsets zero-based, no native C structs on wire. All reserved bits/bytes transmit zero; unknown reserved receive bits ignored unless explicitly required for a command. CRC detects corruption, not authentication or safety.
@@ -31,14 +39,14 @@ Boot token is a correlation aid, not authentication. Both STM32G431K8 MCUs have 
 ## 2. Message IDs and sizes
 | ID | Direction | Payload B | Decoded B | Wire B incl delimiter | Rate |
 |---|---|---:|---:|---:|---|
-| 0x31 SETTINGS | HMI -> main | 16 | 30 | 32 | 10 Hz |
-| 0x32 TELEMETRY | main -> HMI | 110 | 124 | 126 | 20 Hz |
+| 0x35 SETTINGS | HMI -> main | 18 | 32 | 34 | 10 Hz |
+| 0x36 TELEMETRY | main -> HMI | 110 | 124 | 126 | 20 Hz |
 | 0x33 DIAGNOSTICS | both | 40 | 54 | 56 | 1 Hz each |
 | 0x34 CONTROL_RESERVED | neither in current build | 12 | 26 | 28 | never transmitted |
 
 No standalone protocol version field or negotiation; type IDs identify exact layouts. Unknown types ignored and counted. Maximum 128 wire bytes; receiver accepts only listed active lengths. Reserved control layout described solely for forward planning, not an executable operation.
 
-## 3. SETTINGS payload (16 bytes)
+## 3. SETTINGS payload (18 bytes)
 All following offsets are payload-relative (add 12 for decoded frame).
 | Offset | Type | Field |
 |---:|---|---|
@@ -47,8 +55,9 @@ All following offsets are payload-relative (add 12 for decoded frame).
 | 8 | u32 | requested_width_us (10..800000) |
 | 12 | u16 | requested_frequency_cHz (5..20000) |
 | 14 | u16 | requested_supply_V (400..1000) |
+| 16 | u16 | requested_capacitance_uF (1..60000) |
 
-Retain existing defaults 20 us/100 cHz/600 V, current bounds and legacy output behavior pending reviewed migration. HMI sends requests only after observing compatible main telemetry; repeat unchanged tuple/ID as heartbeat; no automatic preset restore. On observed main reboot re-establish exchange, not auto-arm. Main validates all fields and complete packet before changing any setting, reject out-of-range tuple atomically rather than legacy per-field clipping (intentional proposed change for malformed requests; legal HMI requests unaffected). Require nonzero local and peer boot tokens and exact target token match. On duplicate request ID within same peer session, same tuple idempotent, different tuple invalid. No repeated forced timer update just for heartbeat; confirm legacy physical timing regression. Request_id serial order modulo 2^32, zero skipped; stale IDs rejected; on confirmed new peer session reset request tracking. New tuple accepted and configured at appropriate existing timer update boundary; separate pending vs configured, no implied physical measurement. Rejected request leaves prior settings unchanged. Explicitly review new request timing and loss behavior before integration; legacy automatic startup/output continuation are not solved by this protocol.
+Retain existing defaults 20 us/100 cHz/600 V/400 uF, current bounds and legacy output behavior pending reviewed migration. HMI sends requests only after observing compatible main telemetry; repeat unchanged tuple/ID as heartbeat; no automatic preset restore. On observed main reboot re-establish exchange, not auto-arm. Main validates all fields and complete packet before changing any setting, reject out-of-range tuple atomically rather than legacy per-field clipping (intentional proposed change for malformed requests; legal HMI requests unaffected). Require nonzero local and peer boot tokens and exact target token match. On duplicate request ID within same peer session, same tuple idempotent, different tuple invalid. No repeated forced timer update just for heartbeat; confirm legacy physical timing regression. Request_id serial order modulo 2^32, zero skipped; stale IDs rejected; on confirmed new peer session reset request tracking. New tuple accepted and configured at appropriate existing timer update boundary; separate pending vs configured, no implied physical measurement. Rejected request leaves prior settings unchanged. Explicitly review new request timing and loss behavior before integration; legacy automatic startup/output continuation are not solved by this protocol.
 
 ## 4. TELEMETRY payload (110 bytes)
 | Offset | Type | Field |
@@ -74,7 +83,7 @@ Retain existing defaults 20 us/100 cHz/600 V, current bounds and legacy output b
 | 48 | u32 | pulse_counter |
 | 52 | u32[13] | measurement values, order below |
 | 104 | u32 | simulated_generation |
-| 108 | u16 | reserved, zero |
+| 108 | u16 | configured_capacitance_uF (1..60000) |
 
 ### Measurement values (13 u32 fields)
 | Bit/index | Payload offset | Name | Unit per count | Group | Current real availability |
@@ -93,7 +102,7 @@ Retain existing defaults 20 us/100 cHz/600 V, current bounds and legacy output b
 | 11 | 96 | Actual measured pulse width | us | pulse | future |
 | 12 | 100 | Actual measured repetition frequency | cHz | pulse | future |
 
-All unsigned nonnegative; 32-bit max 4294967295 counts. mV/mA/mW/mJ permit later finer acquisition without layout changes; intermediate existing integer V/A/W/J multiplied by 1000 using checked arithmetic; no claim of finer accuracy/resolution. Existing POWER/ENERGY retain estimated provenance and current calculation until separately refined. Actual timing not timer demand; supply actual not BUS or demand substitute. Do not silently saturate values to display limits; invalid on conversion overflow, distinguish display overrange. Unknown values zero on wire but validity bit clear. Bits13..15 reserved. Valid bit means sample available and representable, not calibrated accuracy. Simulated and estimated masks subset of valid, may overlap; never mark dummy as real. Genuine measured or estimated fields separate from synthetic; existing real fields cannot be overwritten by dummy. HMI labels SIM/EST, USB/history preserves masks; dummy excluded from real statistics and lifetime totals. Invalid mask inconsistency rejects telemetry. Actual output/fault/ack fields not simulated in operational intermediate build.
+All unsigned nonnegative; 32-bit max 4294967295 counts. mV/mA/mW/mJ permit later finer acquisition without layout changes; intermediate existing integer V/A/W/J multiplied by 1000 using checked arithmetic; no claim of finer accuracy/resolution. POWER/ENERGY retain estimated provenance; draft B calculates mJ/mW using configured capacitance, integer ADC-derived V and configured frequency, with 64-bit intermediate arithmetic and invalid masks on overflow. Actual timing not timer demand; supply actual not BUS or demand substitute. Do not silently saturate values to display limits; invalid on conversion overflow, distinguish display overrange. Unknown values zero on wire but validity bit clear. Bits13..15 reserved. Valid bit means sample available and representable, not calibrated accuracy. Simulated and estimated masks subset of valid, may overlap; never mark dummy as real. Genuine measured or estimated fields separate from synthetic; existing real fields cannot be overwritten by dummy. HMI labels SIM/EST, USB/history preserves masks; dummy excluded from real statistics and lifetime totals. Invalid mask inconsistency rejects telemetry. Actual output/fault/ack fields not simulated in operational intermediate build.
 
 Pulse/supply group generation increments once per new coherent genuine group acquisition, not every packet; timestamp is sender uptime at acquisition completion (wrap-safe). Unavailable group has no valid genuine bits; generation/timestamp ignored. All valid genuine fields in a group must correspond to same snapshot; future independently measured field that cannot meet grouping requires explicit semantics review. Pulse derived estimates share generation; repeated snapshots not new pulses. Simulated_generation increments on new synthetic snapshot; synthetic data uses frame uptime for scenario/history time, not real group acquisition timestamp. Zero generation is legitimate after wrap; valid mask decides presence. Pulse counter is count of completed main drive pulses since boot, NOT confirmed optical flashes; valid flag required, wrap modulo 2^32, never add simulated counts to real lifetime. Intermediate may leave new counter unavailable until reliably implemented. HMI telemetry stale at 1000 ms without accepted TELEMETRY; main settings-link stale at 1000 ms without valid SETTINGS (including unchanged heartbeat); DIAGNOSTICS never refresh these application timers. Separate transport reception and acquisition age. Main settings-link timeout is reported only in intermediate build; no new physical shutdown behavior implied. After timeout/loss, invalidate display ACK and sequence baseline but retain last request-ID/tuple ordering in the same known boot session, so old IDs cannot become new transactions solely by timeout. Pulse sample may legitimately remain unchanged at 0.05 Hz; do not apply 1s link timeout to pulse acquisition. Show sample age; supply acquisition freshness threshold and optional per-field age limits to be agreed with acquisition implementation; no stale data treated as new. Graph history stores timestamped genuine/synthetic separately, gap on link loss, no repeated pulse samples counted in statistics.
 
@@ -102,7 +111,7 @@ Pulse/supply group generation increments once per new coherent genuine group acq
 
 ### State fields
 output_state: 0 UNKNOWN, 1 OUTPUT_DISABLED (main reports software-disabled), 2 OUTPUT_ENABLED (pulse generator enabled, not instantaneous drive level), 3 FAULT_INHIBITED. These are software-reported states, never proof of electrical safety. Intermediate reports only state it can substantiate; unsupported state UNKNOWN.
-state_valid_flags: bit0 configured width valid; bit1 configured freq valid; bit2 accepted supply demand valid; bit3 output state valid; bit4 fault monitoring/report valid; bit5 pulse counter valid; bits6..7 reserved. If state/fault not valid, state UNKNOWN/fault flags zero, not no-fault indication. fault_flags provisional assignments: bit0 collector overvoltage, bit1 overcurrent, bit2 bus overvoltage, bit3 bus undervoltage, bit4 supply fault, bit5 link-loss inhibit, bit6 internal fault, bits7..15 reserved. Fault bit only asserted by actual implemented monitoring; no simulated hardware fault in intermediate. Fault-valid means supported reporting, not coverage of every possible fault; capability/production validation needed. No arm, disarm or clear-fault actions implemented by this draft.
+state_valid_flags: bit0 configured width valid; bit1 configured freq valid; bit2 accepted supply demand valid; bit3 output state valid; bit4 fault monitoring/report valid; bit5 pulse counter valid; bit6 configured capacitance available; bit7 HMI configuration accepted (not physical verification). If state/fault not valid, state UNKNOWN/fault flags zero, not no-fault indication. fault_flags provisional assignments: bit0 collector overvoltage, bit1 overcurrent, bit2 bus overvoltage, bit3 bus undervoltage, bit4 supply fault, bit5 link-loss inhibit, bit6 internal fault, bits7..15 reserved. Fault bit only asserted by actual implemented monitoring; no simulated hardware fault in intermediate. Fault-valid means supported reporting, not coverage of every possible fault; capability/production validation needed. No arm, disarm or clear-fault actions implemented by this draft.
 
 ## 5. DIAGNOSTICS payload (40 bytes, both directions)
 | Offset | Type | Field |
@@ -128,27 +137,27 @@ All counters since local boot, unsigned wrap; count categories once per rejected
 Reserved ID 0x34, never transmitted or dispatched in intermediate firmware. Proposed fields offset0 u32 target main boot token, 4 u32 transaction ID, 8 u8 opcode (all values currently unassigned), 9..11 reserved zero. Reject/ignore without side effect. Do not implement actual control actions until main-owned preconditions, authority, replay/session and ack semantics independently specified and validated; allocate new ID if layout changes. No dynamic TLV or waveform parser. Optical/temperature/waveform extensions deferred; new ID only when needed.
 
 ## 7. Bandwidth and resources
-At 115200 8N1 = 11520 B/s/direction. Main TX 126*20+56=2576 B/s =22.36%, 126-byte packet 10.94 ms; HMI TX 32*10+56=376 B/s =3.26%. At 50 Hz main TX 6356 B/s =55.17%. Both directions independent, not added against one capacity. Keep 20 Hz initially. Static buffers sized from max frame, e.g. 128-byte decoded/encoded staging and bounded RX circular DMA; exact RAM/flash only after measured builds. No parallel legacy stack in new mode. HMI display up to 10 Hz, graph/history 2–5 Hz, USB up to telemetry rate; avoid full redraw each frame. Firmware memory baseline HMI 50752/63488 app flash and 19352/32768 SRAM; main build size unknown. Proposed font reduction separate.
+At 115200 8N1 = 11520 B/s/direction. Main TX 126*20+56=2576 B/s =22.36%, 126-byte packet 10.94 ms; HMI TX 34*10+56=396 B/s =3.44%. At 50 Hz main TX 6356 B/s =55.17%. Both directions independent, not added against one capacity. Keep 20 Hz initially. Static buffers sized from max frame, e.g. 128-byte decoded/encoded staging and bounded RX circular DMA; exact RAM/flash only after measured builds. No parallel legacy stack in new mode. HMI display up to 10 Hz, graph/history 2–5 Hz, USB up to telemetry rate; avoid full redraw each frame. Firmware memory baseline HMI 50752/63488 app flash and 19352/32768 SRAM; main build size unknown. Proposed font reduction separate.
 
 ## 8. Conformance and freeze
 Before implementation agree group semantics, units, result/flags, boot token source/fallback and stale policy. Golden vectors in separate portable test source (CRC check above plus full COBS frame vectors to be generated from exact draft), cross-codec tests both directions, known lengths, min/max and overflow, malformed/zero/truncated/extra/corrupt frames, unknown type, loss/resync, duplicate/wrap/reboot/timeout, invalid mask, unsupported control, no side effects on rejected requests, genuine vs dummy separation, legacy physical control/measurement regression. Host simulator first; ARM exact compile/link/size both repos with zero generated binary commits/uploads; isolated bench before freeze. No claim of physical output safety or compatibility before verification.
 
 ### Preliminary golden SETTINGS vector
-Offline generated example using original defaults; sender token 0x12345678, target token 0x87654321, sequence 1, uptime 100 ms, request ID 1. CRC 0x8CAE. Decoded 30 B:
+Offline generated example using original defaults; sender token 0x12345678, target token 0x87654321, sequence 1, uptime 100 ms, request ID 1. Capacitance 400 uF; CRC 0xD78A. Decoded 32 B:
 
 ```text
-31 10 01 00 64 00 00 00 78 56 34 12 01 00 00 00 21 43 65 87 14 00 00 00 64 00 58 02 AE 8C
+35 12 01 00 64 00 00 00 78 56 34 12 01 00 00 00 21 43 65 87 14 00 00 00 64 00 58 02 90 01 8A D7
 ```
 
-COBS wire 32 B including delimiter:
+COBS wire 34 B including delimiter:
 
 ```text
-04 31 10 01 02 64 01 01 06 78 56 34 12 01 01 01 06 21 43 65 87 14 01 01 02 64 05 58 02 AE 8C 00
+04 35 12 01 02 64 01 01 06 78 56 34 12 01 01 01 06 21 43 65 87 14 01 01 02 64 07 58 02 90 01 8A D7 00
 ```
 
-Generated using short JS CRC/COBS routines, CRC check string verified; target codec tests pending. Do not transmit vectors to live legacy hardware.
+Generated using short JS CRC/COBS routines, CRC check string verified; shared native golden vector test passed. Do not transmit vectors to live legacy hardware.
 
-## Draft A implementation status (not frozen)
+## Previous draft A implementation status (historical)
 The paired code now implements fixed framing and field storage as documented, subject to bench validation. See SESSION_STATE for exact revisions, CI, memory and limitations. Main target uses original -O0; HMI -Og. Diagnostics HMI TX only after accepted compatible telemetry. Main TX nominal rates deferred during pulse/post-pulse acquisition, so regular cadence not guaranteed. Main result fields report software configuration, not measured output; invalid output/fault/count fields zero, capabilities zero, reset cause unavailable, version 2.0.0 draft placeholder. Nonzero boot tokens required for settings, hardware RNG bounded and not yet tested on target. Frame validation rejects reserved high measurement mask bits in this draft. Valid in-range tuple idempotency tested in pure request model; wrong target token silently drops (no side effect), not a new output action. Main sample generation/timestamp available on completed existing pulse measurements; supply group not yet genuine, seven new dummy fields separate, no data/control crossover. Real per-field freshness, output state/counters/fault semantics and production features still pending. No active CONTROL implementation, no legacy transport fallback. Shared codec and hardware transport byte-identical, native golden/fuzz/roundtrip tests passed; host simulator and physical integration pending. No new physical safety behaviour or assurance. Do not use these builds in an operating legacy pair.
 
 
