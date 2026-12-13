@@ -1,4 +1,16 @@
 # Feature backlog — Strobe main firmware
+
+## 2026-12-13 — owner requirement: main-owned capacitance (proposed draft B, not implemented)
+
+Owner clarified that the main board must know the configured physical discharge-bank capacitance for its own energy/power estimates and possible future refined protection. This supersedes the earlier H56 HMI-only calculation/no-TX plan. Incorporate into both firmware candidates and protocol conformance tests BEFORE paired bench acceptance and interface freeze. Draft A remains the currently built wire contract, not the proposed revised contract.
+
+Proposed compact extension: u16 capacitance in uF, 1 uF resolution; nonzero representable values are not an approved physical range. Choose application bounds based on supported hardware. New incompatible SETTINGS and TELEMETRY format IDs (proposed 0x35/0x36), no parallel compatibility parser. SETTINGS append requested_capacitance_uF at offset 16, payload 18, wire 34 B. TELEMETRY reuse reserved offset 108 for configured_capacitance_uF, append energy_sample_capacitance_uF at offset 110, payload 112, wire 128 B. DIAGNOSTICS unchanged; confirm exact 128 B boundary handling. Main TX 2616 B/s (22.71%), HMI 396 B/s (3.44%). Proposed state-valid bit6 configured capacitance available, bit7 explicitly accepted user configuration rather than nominal fallback; zero sample capacitance means unavailable.
+
+Main owns accepted configuration and energy/power estimates; HMI requests and displays acknowledged value. Validate transaction atomically, invalid leaves prior setting unchanged, duplicate heartbeat idempotent, no timer restaging solely for capacitance change. Associate estimates with capacitance used for acquisition, never relabel old samples. Nominal 400 uF fallback initially for legacy estimates, explicitly identified, not confirmed physical capacitance or protection authority. Define reviewed reset/reconnect and persistence policy; no unrelated operating setpoint restoration or output changes. User value is a configuration assumption, not a measurement; future protection requires separately reviewed hardware-specific bounds, verification, safe invalid/unknown configuration handling and independent safeguards. No new protection/output changes authorized here.
+
+Next: revise layouts/vectors and both firmware models, main estimate handling, HMI configuration/ACK and staged UI, boundary/invalid/duplicate/reset/sample-provenance tests, exact native and ARM compile/link/size checks, then host and isolated joint bench conformance. Documentation-only decision; draft A CI does not validate draft B.
+
+---
 2026-12-12. Proposed M identifiers from reviewed main dev source and companion HMI S01–S26 backlog. No new implementation claims.
 | ID | Feature | Scope / status |
 |---|---|---|
@@ -13,7 +25,7 @@
 | M09 | Parameter transactions | Full validation, accepted/configured values and ACK/limits; S07 |
 | M10 | Fault/protection | Collector/overcurrent/overvoltage, latch/clear preconditions, independent protections; S03/S09 |
 | M11 | Real measurement validity | Calibration, timestamp, event vs periodic, uncertainty; S16/S25 |
-| M12 | Energy/power estimate | Fixed-point precision, effective capacitance, BUS/BRES, estimate labels; S25/H56 |
+| M12 | Energy/power estimate | Main-owned user-configured capacitance, estimate provenance, BUS/BRES; draft B integration before freeze; further precision later; S25/H56 |
 | M13 | Supply integration | Actual supply control/feedback, voltage/current/power, hardware dependent; S01/S02 |
 | M14 | Event/timing statistics | Actual timing, confirmed flash/misfire counts and cumulative energy only with adequate sensing; S12/S13 |
 | M15 | Off-pulse collector data | Validate/expose; S14 |
