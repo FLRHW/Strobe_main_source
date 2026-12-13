@@ -17,6 +17,7 @@
 #include "stm32g4xx_ll_usart.h"
 #include "strobe_link_hw.h"
 #include "strobe_request.h"
+#include "strobe_energy.h"
 
 // ------------------------- 		DEFINES 		-------------------------
 
@@ -50,7 +51,6 @@
 #define	TICK_ADJ			15				// Empirical increase to ON time, to make real output match set point
 #define	PL1_DUR				10				// Duration of PL1 state in terms of number of main cycles; 10 =~ 60 us
 #define	TIM6_TPMS			4				// Number of TIM6 interrupts per ms
-#define CAPAC				400				// Capacitance in uF
 
 // ------------------------- 		MACROS			-------------------------
 
@@ -235,12 +235,14 @@ void strobe_config(void) {					// Carries out general configuration for the boar
 
 static SWRequest request=SW_REQUEST_INITIAL;
 static uint32_t pulse_generation,pulse_stamp,sim_generation;
-static bool sample_valid,settings_recent;
+static bool sample_valid,settings_recent,energy_valid,power_valid;
+static uint32_t energy_mJ,power_mW;
 static uint32_t settings_last;
 static void update_configured(void){
     uint32_t primask=__get_PRIMASK();__disable_irq();
     if(request.pending&&!tick_upd&&!force_upd){
-        uint32_t tuple[3]={(uint32_t)param_req[DURATION],(uint32_t)param_req[FREQUENCY],(uint32_t)param_req[SUPPLY]};
+        uint32_t tuple[4]={(uint32_t)param_req[DURATION],(uint32_t)param_req[FREQUENCY],(uint32_t)param_req[SUPPLY],request.original[3]};
+        if(request.configured[3]!=tuple[3]){energy_valid=false;power_valid=false;}
         sw_request_configured(&request,tuple);
     }
     __set_PRIMASK(primask);
@@ -248,10 +250,14 @@ static void update_configured(void){
 static void receive_frame(const SWFrame *f,bool changed){
     (void)changed;
     update_configured();
+    /* Compare original (unlimited) physical tuple, not clamped width. */
+    const uint32_t *old=request.last?request.original:request.configured;
+    bool physical_change=old[0]!=sw_get32(f->p+8)||old[1]!=sw_get16(f->p+12)||old[2]!=sw_get16(f->p+14);
     uint8_t action=sw_request(&request,sw_boot,f);
     if(action!=SR_STAGE&&action!=SR_HEARTBEAT)return;
     settings_recent=true;settings_last=milliseconds;
     if(action==SR_HEARTBEAT)return;
+    if(!physical_change){update_configured();return;}
     uint32_t primask=__get_PRIMASK();__disable_irq();
     for(uint8_t i=0;i<3;++i)param_req[i]=(int32_t)request.original[i];
     calc_freq_dur();
@@ -263,9 +269,11 @@ static void send_telemetry(uint32_t now){
     sw_request_report(&request,p);
     uint16_t valid=0,sim=0,est=0;
     if(sample_valid){
-        for(uint8_t i=0;i<6;++i)if(meas[i]>=0&&(uint32_t)meas[i]<=UINT32_MAX/1000u){
+        for(uint8_t i=0;i<6;++i)if(i!=ENERGY&&i!=POWER&&meas[i]>=0&&(uint32_t)meas[i]<=UINT32_MAX/1000u){
             sw_put32(p+52+4u*i,(uint32_t)meas[i]*1000u);valid|=(uint16_t)(1u<<i);
         }
+        if(energy_valid){sw_put32(p+52+4u*ENERGY,energy_mJ);valid|=1u<<ENERGY;}
+        if(power_valid){sw_put32(p+52+4u*POWER,power_mW);valid|=1u<<POWER;}
         est=valid&((1u<<POWER)|(1u<<ENERGY));
         sw_put32(p+32,pulse_generation);sw_put32(p+36,pulse_stamp);
     }
@@ -281,6 +289,7 @@ static void send_telemetry(uint32_t now){
 void strobe_main() {
 	uint32_t LED_tog_t = 0, uart_tr_t = 0, diag_t = 0, PL1_cnt = 0;
 	uint16_t vb_min = 4095, ip_max = 0, vc_max = 0, vb_max = 0, vco = 0;
+    uint16_t pulse_cap=SW_CAP_DEFAULT;
 	LED_OFF;
 	strobe_config();
 
@@ -339,12 +348,12 @@ void strobe_main() {
 						meas[BRES] = (vb_min*1137)/4550;	// Calculates bus voltage at the end of pulse
 						meas[IPEAK] = (ip_max*44)/273;		// Calculates lamp peak current
 						meas[VCOL] = (vc_max*1137)/4550;
-						if (meas[BUS] >= meas[BRES]) {		// Calculates pulse energy based on bus voltage drop after pulse
-							meas[ENERGY] = CAPAC*(meas[BUS]*meas[BUS]-meas[BRES]*meas[BRES])/(2*1000000);
-						} else {
-							meas[ENERGY] = 0;
-						}
-						meas[POWER] = meas[ENERGY]*param_req[FREQUENCY]/100;	// Calculates power based on measured pulse energy and operating frequency
+                        energy_valid=false;power_valid=false;
+                        if(pulse_cap==request.configured[3]){
+                            SWEstimate estimate=sw_estimate(pulse_cap,(uint32_t)meas[BUS],(uint32_t)meas[BRES],(uint32_t)param_req[FREQUENCY]);
+                            energy_mJ=estimate.energy_mJ;power_mW=estimate.power_mW;
+                            energy_valid=estimate.energy_valid;power_valid=estimate.power_valid;
+                        }
                         sample_valid=!LL_ADC_IsActiveFlag_OVR(ADC2);++pulse_generation;pulse_stamp=milliseconds;
 						vb_min = 4095;
 						ip_max = 0;
@@ -360,6 +369,7 @@ void strobe_main() {
 					if (adc2_bkp[LAMPPV] > vb_max) vb_max = adc2_bkp[LAMPPV];	// Tracks maximum bus voltage
 					if (outen) {
 						vc_max = 0;
+                        pulse_cap=(uint16_t)request.configured[3];
 						cycle = PH;
 						LED_TOG;
 					}
