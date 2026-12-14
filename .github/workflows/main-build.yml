@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - dev2
+      - adc
       - 'dev2-check/**'
     paths:
       - 'Core/**'
