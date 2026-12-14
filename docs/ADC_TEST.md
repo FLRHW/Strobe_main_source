@@ -1,0 +1,31 @@
+# E01 — ADC acquisition experiment (adc branch)
+
+## Status and scope
+Standalone experimental target; **not operational strobe firmware**. Source based on dev2 f52eba3973e358d49e65d5c58d2dadf4cefc13d3. No HMI or protocol change. The experiment does not call strobe_main, start its communication service, or enable its timer interrupts. PA11 is initialized as a low GPIO and held low in the idle loop; TIM2 is repurposed solely as an ADC trigger. No proof of physical output safety is claimed. Keep the HV independently inhibited, isolated and discharged/verified safe, including during programming and reset. Never connect grounded instruments across the isolation barrier. Do not connect a test source to a driven analogue output; use an approved isolated low-voltage fixture. Lamp-on tests are a separate future experiment, not part of E01.
+
+## Procedure
+1. Check out adc, build Debug using the usual STM32CubeIDE project or pinned build script. Confirm the source revision and a successful build before programming. Do not program dev2 or a different branch by accident. Keep the existing HMI unchanged; it will not receive telemetry from this build.
+2. Program main, start/run without halting, single-stepping, semihosting or live watch polling. The first test suite starts automatically after reset. Breakpoints during acquisition invalidate timing results. After roughly 20 s of uninterrupted execution, halt and inspect adc_test_done, adc_test_fatal, adc_test_index and adc_test_results in the debugger. If done is 0, resume without using that run as a valid measurement and rerun from reset. A full run on an unloaded board is expected to take about 14 s, plus initialization/failure timeout overhead.
+3. Read the complete adc_test_results array. In GDB: p adc_test_done; p adc_test_fatal; p adc_test_index; p adc_test_results. Repeat from reset with the same stable safe inputs for repeatability. Record input conditions, source revision, optimization, and result array. A discharged-board/no-stimulus run verifies digital throughput only, not analogue accuracy.
+4. Reflash the previously accepted operational firmware before any separate operating-condition testing, retaining independent inhibit during transition.
+
+## Configuration
+150 MHz core/TIM2, nominal 50 MHz ADC2, 12-bit, one hardware-triggered three-rank scan (PA4 bus, PA5 current, PA6 collector) per update. ADC2 uses circular DMA1 channel 2, 1536 halfwords (3072 bytes), 256 complete scans per half. Poll HT/TC flags without DMA interrupts; count a completed half only if both flags are not simultaneously pending, order is correct, and a new boundary has not arrived during processing. Check ADC OVR and DMA TE continuously. Stop after 1024 accepted half-buffers = 262144 scans per profile, or on failure. No continuous raw storage or streaming.
+
+Profiles 0–4: DMA-only, 100/250/400/500/600 kSPS per channel, 12.5 ADC cycles sampling.
+Profiles 5–9: same rates with per-channel integer min/max/sum computed for every sample.
+Profile 10: stats, 500 kSPS, 6.5 cycles.
+Profile 11: stats, 250 kSPS, 24.5 cycles.
+Profile 12: stats, 100 kSPS, 47.5 cycles.
+ADC sampling times are in sample_cycles_x2 (25 = 12.5). Actual input settling still depends on the modified analogue front end.
+
+## Results
+status: 0 pending, 1 running, 2 pass, 3 ADC OVR, 4 DMA TE, 5 late/ambiguous DMA boundary, 6 no boundary within 200 ms, 7 observed rate differs from requested by more than 1%, 8 init/stop error. Pass means a completed digital test only; not verified analogue bandwidth or safety. adc_test_fatal: 0 no fatal setup/stop error, 1 DWT cycle counter unavailable, 2 calibration timeout, 3 ADC stop failed. Index identifies current case; 13 means all cases attempted. A failed high-rate case does not invalidate successful lower-rate cases. A fatal stop failure prevents subsequent profiles. DMA-only or failed case statistics are zero (not valid measurements).
+
+rate_hz is the requested rate; measured_hz is DWT-estimated from accepted block-boundary intervals, not an external calibrated rate. blocks and scans count accepted halves and scans. max_interval_cycles is the worst observed block interval; max_process_cycles is the max observed in-block processing time (excludes flag handling). Convert cycles to microseconds by dividing by 150. A half-buffer deadline is 256/rate seconds. Mean ADC code = sum/scans for a passed stats profile. Min/max range indicates variation but does not prove absolute accuracy, ENOB, settling or absence of aliasing. The test detects boundary overlap conservatively, does not independently count every timer trigger, and must be run without debugger halts.
+
+## Follow-up
+- Compare raw ADC statistics for stable known inputs at different sample times; use safe low-voltage fixture for settling/crosstalk. Actual modified analogue cutoff is unknown; schematic nominal values are not authoritative.
+- Compare -O0 with optimized builds later; this initial experiment keeps existing project optimization. Add scope timing marker and/or independent trigger/sample counter in a follow-up if needed.
+- Keep uniform full-rate DMA as initial baseline; compare cheap fixed-ratio and deadband reduction on bus/trend data after preserving full-rate peaks/edge-associated samples, validity, and event timing. Downsampling after conversion cannot reduce ADC/DMA traffic and value-dependent filtering has CPU cost; quantify before choosing. No thinning of data required for validated energy/peak calculations unless error bounds are demonstrated.
+- Later separate branches: tim (dummy logic hardware pulse generation), sync (variable-width/period edge correlation), load (processing/UART stress), lim (offline energy/power logic). Limiting behavior remains undecided; at minimum discuss inhibiting future pulses after an observed violation, not claiming current-pulse protection. HMI inputs for maximum discharge energy and average power plus main-side acknowledgement/limiting status are future protocol requirements; actual/effective width distinct from requested width. Acquisition accuracy takes precedence over UART throughput.
