@@ -1,5 +1,11 @@
 # Project handover — Strobe main firmware
 
+## 2026-12-14 — E01 ADC experiment offline build accepted
+
+Exact CI source/workflow revision 41dd693bea887b12d6ee30100d5816f366cf58a8: https://github.com/FLRHW/Strobe_main_source/actions/runs/49252661936 (job 151526377211) SUCCESS, native regression suite and pinned ARM GNU 14.3.1 compile/link at existing -O0/no LTO, zero warnings; FLASH 15548/65536 B, static SRAM 7168/32768 B. Verified Core/Src/main.c blob 44699ec80d01f0cf1712dcc731da9ca87df3d31d identical between tested revision and adc branch after documentation-only commits. Native tests are baseline regressions, not an ADC hardware simulation. Ready for isolated low-voltage bench procedure docs/ADC_TEST.md; no hardware test yet, no binary artifact uploaded, no operation with HV active. Owner to return debugger result array and input conditions. dev2, HMI and protocol remain unchanged.
+
+---
+
 ## 2026-12-14 — E01 ADC experiment started on adc branch
 
 Owner authorises separate experimental firmware and short branch names. Source baseline dev2 f52eba3973e358d49e65d5c58d2dadf4cefc13d3; experiment source 176865b7a62cb9c9c32d6ff2714da02f672fb08a. ADC2 three-channel hardware TIM2-triggered circular DMA sweep, 100–600 kSPS/channel, 12.5/6.5/24.5/47.5 cycle acquisition options, DMA-only and full integer statistics cases; 13 profiles, DWT block-rate/processing timing, conservative DMA boundary/OVR/TE/timeout checks. Results via debugger after adc_test_done. See docs/ADC_TEST.md. No operational main loop, no lamp enable generation (PA11 low), no HMI/protocol change. Owner suggests lamp-on may be acceptable; initial experiment deliberately retains independent HV inhibit and discharged/isolated condition to separate digital acquisition from switching; later live-condition test requires separate review. CI configured on adc only at 41dd693bea887b12d6ee30100d5816f366cf58a8; compile/link and physical verification not yet established at time of this entry. No changes to dev2 or other repos. Do not flash until exact revision builds successfully.
