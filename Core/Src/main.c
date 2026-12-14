@@ -61,6 +61,210 @@ static void MX_USART2_UART_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* E01 standalone acquisition experiment. No lamp-drive or wire application. */
+#define AT_CLOCK 150000000u
+#define AT_HALF_SCANS 256u
+#define AT_HALF_WORDS (AT_HALF_SCANS * 3u)
+#define AT_BLOCKS 1024u
+#define AT_TIMEOUT (AT_CLOCK / 5u)
+enum { AT_PENDING=0, AT_RUNNING=1, AT_PASS=2, AT_OVR=3, AT_DMA=4,
+       AT_LATE=5, AT_TIMEOUT_ERR=6, AT_RATE=7, AT_INIT=8 };
+typedef struct {
+    uint32_t rate, smp, sample_cycles_x2, stats;
+} at_profile_t;
+static const at_profile_t at_profiles[] = {
+    {100000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {250000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {400000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {100000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {250000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {400000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {500000u, LL_ADC_SAMPLINGTIME_6CYCLES_5,13u,1u},
+    {250000u, LL_ADC_SAMPLINGTIME_24CYCLES_5,49u,1u},
+    {100000u, LL_ADC_SAMPLINGTIME_47CYCLES_5,95u,1u},
+};
+#define AT_COUNT (sizeof(at_profiles)/sizeof(at_profiles[0]))
+typedef struct {
+    uint32_t status, rate_hz, sample_cycles_x2, stats;
+    uint32_t blocks, scans, measured_hz, max_process_cycles, max_interval_cycles;
+    uint32_t min[3], max[3], sum[3];
+} at_result_t;
+/* Read via debugger ONLY after adc_test_done becomes nonzero. */
+volatile at_result_t adc_test_results[AT_COUNT];
+volatile uint32_t adc_test_done, adc_test_index, adc_test_fatal;
+static volatile uint16_t at_dma[2u * AT_HALF_WORDS];
+
+static uint32_t at_stop(void)
+{
+    LL_TIM_DisableCounter(TIM2);
+    if (LL_ADC_REG_IsConversionOngoing(ADC2)) {
+        LL_ADC_REG_StopConversion(ADC2);
+        uint32_t t = DWT->CYCCNT;
+        while (LL_ADC_REG_IsConversionOngoing(ADC2))
+            if ((uint32_t)(DWT->CYCCNT-t) > AT_TIMEOUT) return 0u;
+    }
+    LL_DMA_DisableChannel(DMA1, LL_DMA_CHANNEL_2);
+    if (LL_ADC_IsEnabled(ADC2)) {
+        LL_ADC_Disable(ADC2);
+        uint32_t t = DWT->CYCCNT;
+        while (LL_ADC_IsEnabled(ADC2))
+            if ((uint32_t)(DWT->CYCCNT-t) > AT_TIMEOUT) return 0u;
+    }
+    LL_DMA_ClearFlag_GI2(DMA1);
+    return 1u;
+}
+
+static uint32_t at_start(const at_profile_t *p)
+{
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_17, p->smp);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_13, p->smp);
+    LL_ADC_SetChannelSamplingTime(ADC2, LL_ADC_CHANNEL_3, p->smp);
+    LL_ADC_REG_SetTriggerSource(ADC2, LL_ADC_REG_TRIG_EXT_TIM2_TRGO);
+    LL_ADC_REG_SetTriggerEdge(ADC2, LL_ADC_REG_TRIG_EXT_RISING);
+    LL_DMA_ClearFlag_GI2(DMA1);
+    LL_DMA_ConfigAddresses(DMA1, LL_DMA_CHANNEL_2,
+        LL_ADC_DMA_GetRegAddr(ADC2, LL_ADC_DMA_REG_REGULAR_DATA),
+        (uint32_t)at_dma, LL_DMA_DIRECTION_PERIPH_TO_MEMORY);
+    LL_DMA_SetDataLength(DMA1, LL_DMA_CHANNEL_2, 2u * AT_HALF_WORDS);
+    LL_DMA_EnableChannel(DMA1, LL_DMA_CHANNEL_2);
+    LL_ADC_ClearFlag_ADRDY(ADC2);
+    LL_ADC_ClearFlag_OVR(ADC2);
+    LL_ADC_ClearFlag_EOS(ADC2);
+    LL_ADC_Enable(ADC2);
+    uint32_t t = DWT->CYCCNT;
+    while (!LL_ADC_IsActiveFlag_ADRDY(ADC2))
+        if ((uint32_t)(DWT->CYCCNT-t) > AT_TIMEOUT) return 0u;
+    /* Update event loads PSC/ARR while TRGO is disconnected from update.
+       ADC is armed only after this event. */
+    LL_TIM_SetTriggerOutput(TIM2, LL_TIM_TRGO_RESET);
+    LL_TIM_SetPrescaler(TIM2, 0u);
+    LL_TIM_SetAutoReload(TIM2, AT_CLOCK / p->rate - 1u);
+    LL_TIM_GenerateEvent_UPDATE(TIM2);
+    LL_TIM_ClearFlag_UPDATE(TIM2);
+    LL_TIM_SetCounter(TIM2, 0u);
+    LL_TIM_SetTriggerOutput(TIM2, LL_TIM_TRGO_UPDATE);
+    LL_ADC_REG_StartConversion(ADC2);
+    LL_TIM_EnableCounter(TIM2);
+    return 1u;
+}
+
+static uint32_t at_case(uint32_t index)
+{
+    const at_profile_t *p=&at_profiles[index];
+    at_result_t r={0};
+    r.rate_hz=p->rate;
+    r.sample_cycles_x2=p->sample_cycles_x2;
+    r.stats=p->stats;
+    for (unsigned c=0;c<3;c++) r.min[c]=4095u;
+    r.status=AT_RUNNING;
+    adc_test_results[index]=r;
+    if (!at_start(p)) {
+        r.status=AT_INIT;
+        goto finish;
+    }
+    uint32_t first=0u, last=DWT->CYCCNT, previous=last;
+    while (r.blocks < AT_BLOCKS) {
+        uint32_t ht=LL_DMA_IsActiveFlag_HT2(DMA1);
+        uint32_t tc=LL_DMA_IsActiveFlag_TC2(DMA1);
+        uint32_t now=DWT->CYCCNT;
+        if (LL_ADC_IsActiveFlag_OVR(ADC2)) {r.status=AT_OVR;break;}
+        if (LL_DMA_IsActiveFlag_TE2(DMA1)) {r.status=AT_DMA;break;}
+        if (!ht && !tc) {
+            if ((uint32_t)(now-last)>AT_TIMEOUT) {r.status=AT_TIMEOUT_ERR;break;}
+            continue;
+        }
+        if ((ht && tc) || ((r.blocks & 1u) ? !tc : !ht)) {
+            r.status=AT_LATE;break;
+        }
+        if (!r.blocks) first=now;
+        else {
+            uint32_t dt=now-previous;
+            if (dt>r.max_interval_cycles) r.max_interval_cycles=dt;
+        }
+        previous=last=now;
+        if (ht) LL_DMA_ClearFlag_HT2(DMA1); else LL_DMA_ClearFlag_TC2(DMA1);
+        uint32_t off=ht ? 0u : AT_HALF_WORDS;
+        uint32_t begin=DWT->CYCCNT;
+        if (p->stats) {
+            for (uint32_t k=0;k<AT_HALF_WORDS;k+=3u) {
+                for (unsigned c=0;c<3;c++) {
+                    uint32_t x=at_dma[off+k+c];
+                    if (x<r.min[c]) r.min[c]=x;
+                    if (x>r.max[c]) r.max[c]=x;
+                    r.sum[c]+=x;
+                }
+            }
+        }
+        uint32_t elapsed=DWT->CYCCNT-begin;
+        if (elapsed>r.max_process_cycles) r.max_process_cycles=elapsed;
+        /* Conservative: reject a block if next boundary occurred while
+           reading it, since DMA may have started overwriting that half. */
+        if (LL_ADC_IsActiveFlag_OVR(ADC2)) {r.status=AT_OVR;break;}
+        if (LL_DMA_IsActiveFlag_TE2(DMA1)) {r.status=AT_DMA;break;}
+        if (LL_DMA_IsActiveFlag_HT2(DMA1)||LL_DMA_IsActiveFlag_TC2(DMA1)) {
+            r.status=AT_LATE;break;
+        }
+        ++r.blocks;
+    }
+    r.scans=r.blocks*AT_HALF_SCANS;
+    if (r.blocks==AT_BLOCKS) {
+        uint32_t ticks=last-first;
+        if (ticks) r.measured_hz=(uint32_t)(((uint64_t)(AT_BLOCKS-1u)*
+                                  AT_HALF_SCANS*AT_CLOCK)/ticks);
+        uint32_t error=(r.measured_hz>p->rate)?r.measured_hz-p->rate:p->rate-r.measured_hz;
+        r.status=(error<=p->rate/100u)?AT_PASS:AT_RATE;
+    }
+finish:
+    /* Reject partial statistics if a failure occurred. */
+    if (!p->stats || r.status!=AT_PASS) {
+        for (unsigned c=0;c<3;c++) r.min[c]=r.max[c]=r.sum[c]=0u;
+    }
+    uint32_t stopped=at_stop();
+    if (!stopped) r.status=AT_INIT;
+    adc_test_results[index]=r;
+    return stopped;
+}
+
+static void adc_test_run(void)
+{
+    /* PA11 remains a low GPIO. No timer output mux, no application init. */
+    LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
+    LL_TIM_DisableIT_UPDATE(TIM2);
+    LL_TIM_DisableIT_UPDATE(TIM6);
+    LL_DMA_DisableIT_TC(DMA1,LL_DMA_CHANNEL_2);
+    LL_DMA_DisableIT_HT(DMA1,LL_DMA_CHANNEL_2);
+    LL_DMA_DisableIT_TE(DMA1,LL_DMA_CHANNEL_2);
+    NVIC_DisableIRQ(TIM2_IRQn);
+    NVIC_DisableIRQ(TIM6_DAC_IRQn);
+    NVIC_DisableIRQ(DMA1_Channel2_IRQn);
+    LL_DMA_SetChannelPriorityLevel(DMA1, LL_DMA_CHANNEL_2, LL_DMA_PRIORITY_HIGH);
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT=0u;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    uint32_t t=DWT->CYCCNT;
+    for (volatile unsigned i=0;i<100u;i++) {}
+    if (DWT->CYCCNT==t) {adc_test_fatal=1u;adc_test_done=1u;return;}
+    LL_mDelay(1);
+    LL_ADC_StartCalibration(ADC2,LL_ADC_SINGLE_ENDED);
+    t=DWT->CYCCNT;
+    while (LL_ADC_IsCalibrationOnGoing(ADC2)) {
+        if ((uint32_t)(DWT->CYCCNT-t)>AT_TIMEOUT) {
+            adc_test_fatal=2u;adc_test_done=1u;return;
+        }
+    }
+    LL_mDelay(1);
+    for (adc_test_index=0u;adc_test_index<AT_COUNT;adc_test_index++) {
+        if (!at_case(adc_test_index)) {adc_test_fatal=3u;break;}
+    }
+    __DMB();
+    adc_test_done=1u;
+}
+
+
 /* USER CODE END 0 */
 
 /**
@@ -110,6 +314,8 @@ int main(void)
   MX_TIM6_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  adc_test_run();
+
 
   /* USER CODE END 2 */
 
@@ -117,7 +323,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	strobe_main();
+	LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port, LAMP_EN_Pin);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
