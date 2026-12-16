@@ -1,5 +1,27 @@
 # E02 — isolated hardware timer experiment (tim branch)
 
+## E02 v2 bench acceptance — 2026-12-16
+
+Owner returned complete v2 result array: version=2, done=1, fatal=0, index=9, all nine status=2. All 729 commanded pulses observed as matching rises/falls on PA8, 720 inter-rise intervals, 729 gate_valid, zero gate_bad. Every gated min=max=predicted_width. No reported high PA11 sample; last_pins=57344 (0xE000) in every profile. No independent scope/clock trace supplied; debugger halted during idle after suite. Bench setup inferred from prior instructions, not separately reported. The GDB stop in LL_GPIO_ResetOutputPin with apparently nonsensical displayed arguments is not evidence of an output fault; no fault reported and the run completed, exact debug-frame explanation unverified.
+
+| Frequency (Hz) | Requested width (us) | Pulses | Internal gate width (ticks, min=max) | PA8 period error (ticks) | PA8 width error vs predicted (ticks) | Predicted width vs request (ticks) | PA8 comparison bound (ticks) |
+|---:|---:|---:|---:|---|---|---:|---:|
+| 1 | 1000 | 3 | 150000 | -2…38 | -26…34 | 0 | 54 |
+| 299.99 | 10 | 300 | 1500 | -12…34 | -10…32 | 0 | 54 |
+| 299.99 | 1650 | 300 | 247500 | -12…34 | -10…32 | 0 | 54 |
+| 100 | 333 | 100 | 49950 | -34…11 | -19…24 | 0 | 54 |
+| 10 | 50000 | 12 | 7500000 | -34…33 | -29…12 | 0 | 49 |
+| 5 | 65537 | 6 | 9830548 | -31…9 | -17…24 | -2 | 49 |
+| 1 | 499999 | 3 | 74999850 | -3…11 | -15…17 | 0 | 49 |
+| 0.5 | 999999 | 3 | 149999850 | -4…-1 | -16…5 | 0 | 49 |
+| 0.05 | 999999 | 2 | 149999850 | -1…-1 | -16…5 | 0 | 49 |
+
+At nominal 150 MHz (6.667 ns/tick), largest PA8 period deviation from programmed period 38 ticks (0.253 us), largest width deviation 34 ticks (0.227 us), largest interval bound 54 ticks (0.360 us); max observed polling gap 504 ticks (3.36 us) including post-fall diagnostic work, below 600-tick abort. Primary results subject to software observation uncertainty and same-clock reference. All internal gate width counts exact with respect to predicted width at the resolution of the modulo/gated counter and coarse DWT unwrap; not proof of zero physical-edge jitter or absolute oscillator accuracy. Eight tested requested widths exact nominally; 65537 us requested produces 9830548 ticks = 65536.986667 us (13.33 ns short). At 299.99 Hz the rounded 500017 tick period gives nominal 299.98980035 Hz, quantization error -0.00019965 Hz. No electrical/analogue pin shape, real lamp, operational load, live updates or ADC synchronization tested.
+
+E02 isolated alternate hardware PWM candidate accepted. Owner explicitly prefers retaining existing validated pulse-generation logic absent a concrete benefit. Consequently E03 should first evaluate the existing timer/ISR edge generator with provisional 500 kSPS/channel ADC2 mixed 12.5/24.5/12.5 cycle circular acquisition; establish edge/sample association, aperture latency, processing budget and jitter vs baseline while routing dummy output or independently inhibiting equipment per test. Define test before any source change; compare hardware timer candidate only if useful. Do not merge tim into dev2 or infer approval of operational pulse generation replacement. No code or protocol changes from this result; next test implementation awaiting owner direction.
+
+---
+
 ## Scope
 Standalone **de-energized bench firmware only**, based on adc after E01C acceptance. PA11/LAMP_EN remains an ordinary push-pull GPIO commanded low from early main and checked during each profile. TIM1_CH1 is routed to PA8 (status LED, AF6); PA11 is never configured for timer output. No HMI or supply communication, ADC, DMA, application timer IRQ or strobe_main invocation. Firmware cannot guarantee pin state during reset/programming or independently protect the hardware. Keep HV isolated, discharged, verified safe and independent physical inhibition throughout; no applied stimulus for this test. The LED output is a dummy signal, not a lamp drive.
 
