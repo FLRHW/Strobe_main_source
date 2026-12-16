@@ -1,5 +1,11 @@
 # Project handover — Strobe main firmware
 
+## E02 v2 bench acceptance — 2026-12-16
+
+Owner returned complete result array, version=2/done=1/fatal=0/index=9, 9/9 profiles status 2, 729/729 pulses both PA8 rises/falls and valid TIM3 gate counts, 720 inter-rise periods, zero gate_bad. Gate min=max=predicted in every profile. 0.05–299.99 Hz and 10–999999 us tested. Max PA8 period deviation 38 ticks (0.253 us), width deviation 34 ticks (0.227 us), comparison bound 54 ticks (0.360 us); max poll gap 504 ticks <600. Eight requested widths nominally exact, 65537 us quantizes to 65536.986667 us. No PA11 high reported, no independent scope/clock or live load verification; conditions inferred from test instructions. E02 isolated alternate PWM candidate passes but does not replace owner-validated existing pulse generation. E03 proposal: use existing pulse generator and E01C nominal 500 kSPS/ch mixed sampling baseline first; assess edge association and timing/jitter/CPU budget before deciding if alternate hardware PWM justified. Full numerical analysis in docs/TIM_TEST.md. No code/dev2/adc/HMI/protocol changes, no merge; await next test authorization.
+
+---
+
 ## Owner clarification on pulse generation and test permissions — 2026-12-16
 
 Owner reports existing main firmware was already validated for pulse duration and frequency (possibly dev/dev2 as well; exact tested branch/revision and coverage not supplied). Preserve the established pulse generation logic as the reference and default integration choice unless a concrete measured benefit or requirement justifies replacement. E02 is an isolated alternative for evaluating hardware timing and potential ADC edge synchronization/CPU-load benefits, not approval to replace the operational generator. Before selecting an architecture, compare against the existing generator using the E01C provisional acquisition configuration, measured timing/latency, jitter and CPU budget; preserve the accepted behavior unless a change is justified and reviewed.
