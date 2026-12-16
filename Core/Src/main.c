@@ -5,7 +5,7 @@
 void SystemClock_Config(void);
 enum { E02_PENDING=0, E02_RUNNING=1, E02_PASS=2, E02_PLAN=3,
        E02_TIMEOUT=4, E02_OVERCAPTURE=5, E02_ORDER=6, E02_TIMING=7,
-       E02_POLL_GAP=8, E02_LAMP=9 };
+       E02_POLL_GAP=8, E02_LAMP=9, E02_DWT=10 };
 typedef struct { uint32_t centihz, us, pulses; } Profile;
 static const Profile profiles[]={
     {100,1000,3}, {29999,10,300}, {29999,1650,300},
@@ -17,7 +17,8 @@ typedef struct {
     uint32_t status, centihz, us, requested_pulses;
     uint32_t master_period, slave_psc, slave_arr, slave_ccr, predicted_width;
     uint32_t rises, falls, period_min, period_max, width_min, width_max;
-    uint32_t max_poll_gap, last_sr;
+    uint32_t max_poll_gap, last_sr, last_pins, max_interval_bound;
+    uint32_t gate_valid, gate_bad, gate_min, gate_max, gate_last_raw, gate_last;
 } Result;
 volatile uint32_t tim_test_version, tim_test_done, tim_test_fatal, tim_test_index;
 volatile uint32_t tim_test_request; /* after suite: 1-based profile to repeat */
@@ -76,29 +77,26 @@ static void configure(const E02Plan *p)
     LL_GPIO_SetAFPin_8_15(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_AF_6);
     LL_GPIO_SetPinMode(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_MODE_ALTERNATE);
 
-    /* TIM3 free-running internal edge capture. Both channels use TRC,
-     * sourced from TIM1 OC1REF on ITR0; CH1 rising, CH2 falling. */
+    /* TIM3 counts only while TIM1 OC1REF (ITR0) is high.
+     * Its modulo-65536 delta is read after each physical PA8 fall. */
     TIM3->PSC=0;
     TIM3->ARR=65535u;
     TIM3->EGR=TIM_EGR_UG;
     TIM3->SR=0;
-    TIM3->SMCR=LL_TIM_TS_ITR0;
-    TIM3->CCMR1=TIM_CCMR1_CC1S | TIM_CCMR1_CC2S;
-    TIM3->CCER=TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC2P;
+    TIM3->SMCR=LL_TIM_TS_ITR0 | LL_TIM_SLAVEMODE_GATED;
     TIM3->CR1=TIM_CR1_CEN;
     TIM1->SMCR=LL_TIM_TS_ITR1 | LL_TIM_SLAVEMODE_TRIGGER;
 }
 
-static int near(uint32_t x,uint32_t y)
-{
-    return x>=y ? x-y<=4u : y-x<=4u;
-}
 static void extrema(uint32_t x,uint32_t *lo,uint32_t *hi)
 {
     if(x<*lo) *lo=x;
     if(x>*hi) *hi=x;
 }
-static Result run_profile(Profile pr)
+/* PA8 input buffer remains enabled in AF mode (RM0440 GPIO section).
+ * TIM3 gated count is a secondary diagnostic, independent of TRC captures.
+ * No GPIO write participates in generating a pulse. */
+static __attribute__((optimize("O2"))) Result run_profile(Profile pr)
 {
     Result r={0};
     E02Plan p;
@@ -109,49 +107,80 @@ static Result run_profile(Profile pr)
     r.slave_psc=p.div-1u; r.slave_arr=p.width_ticks; r.slave_ccr=1;
     r.predicted_width=p.width_cycles;
     r.period_min=UINT32_MAX; r.width_min=UINT32_MAX;
+    r.gate_min=UINT32_MAX;
     configure(&p);
+    uint16_t last_gate=(uint16_t)TIM3->CNT;
+    uint32_t initial=GPIOA->IDR;
     uint32_t last_poll=DWT->CYCCNT, last_edge=last_poll;
-    uint32_t rise_time=0;
-    uint16_t rise_cap=0;
+    uint32_t rise_time=0, rise_gap=0;
+    uint32_t high=0;
+    if(initial&LAMP_EN_Pin) { r.status=E02_LAMP; stop_test(); return r; }
+    if(initial&ST_LED_Pin) { r.status=E02_ORDER; stop_test(); return r; }
+
     TIM2->CR1 |= TIM_CR1_CEN;
     while(r.falls<pr.pulses) {
-        uint32_t sr=TIM3->SR;
+        uint32_t pins=GPIOA->IDR;
         uint32_t now=DWT->CYCCNT;
         uint32_t gap=now-last_poll;
         last_poll=now;
         if(gap>r.max_poll_gap) r.max_poll_gap=gap;
-        r.last_sr=sr;
-        /* Bound the DWT coarse timestamp error to well below half a
-         * TIM3 wrap; debugger pauses are not valid measurements. */
-        if(gap>10000u) { r.status=E02_POLL_GAP; break; }
-        if(LL_GPIO_IsInputPinSet(LAMP_EN_GPIO_Port,LAMP_EN_Pin)) {
-            r.status=E02_LAMP; break;
-        }
-        if(sr&(TIM_SR_CC1OF|TIM_SR_CC2OF)) { r.status=E02_OVERCAPTURE; break; }
-        if(sr&TIM_SR_CC1IF) {
-            uint16_t cap=(uint16_t)TIM3->CCR1; /* read clears CC1IF */
-            if(r.rises!=r.falls) { r.status=E02_ORDER; break; }
-            if(r.rises) {
-                uint32_t dt=e02_unwrap((uint16_t)(cap-rise_cap),now-rise_time);
-                extrema(dt,&r.period_min,&r.period_max);
-                if(!near(dt,p.period)) { r.status=E02_TIMING; break; }
+        r.last_pins=pins;
+        /* A 600-cycle (4 us) ceiling is smaller than half the shortest
+         * 10 us pulse: no complete legitimate pulse can hide in a gap. */
+        if(gap>600u) { r.status=E02_POLL_GAP; break; }
+        if(pins&LAMP_EN_Pin) { r.status=E02_LAMP; break; }
+        uint32_t level=(pins&ST_LED_Pin)!=0u;
+        if(level!=high) {
+            high=level;
+            last_edge=now;
+            if(level) {
+                if(r.rises) {
+                    uint32_t dt=now-rise_time;
+                    uint32_t bound=e02_poll_bound(gap,rise_gap);
+                    extrema(dt,&r.period_min,&r.period_max);
+                    if(bound>r.max_interval_bound) r.max_interval_bound=bound;
+                    if(!e02_within(dt,p.period,bound)) {
+                        ++r.rises; r.status=E02_TIMING; break;
+                    }
+                }
+                rise_time=now; rise_gap=gap; ++r.rises;
+            } else {
+                uint32_t dt=now-rise_time;
+                uint32_t bound=e02_poll_bound(gap,rise_gap);
+                extrema(dt,&r.width_min,&r.width_max);
+                if(bound>r.max_interval_bound) r.max_interval_bound=bound;
+                ++r.falls;
+                /* Allow the internal gate to settle, then confirm it is
+                 * stopped. Poll-based width supplies wrap disambiguation.
+                 * A gate discrepancy is explicitly counted, not silently
+                 * substituted for a physical PA8 interval. */
+                uint32_t wait=DWT->CYCCNT;
+                while((uint32_t)(DWT->CYCCNT-wait)<16u) {}
+                uint16_t cap_a=(uint16_t)TIM3->CNT;
+                wait=DWT->CYCCNT;
+                while((uint32_t)(DWT->CYCCNT-wait)<16u) {}
+                uint16_t cap_b=(uint16_t)TIM3->CNT;
+                uint16_t raw=(uint16_t)(cap_b-last_gate);
+                uint32_t gate=e02_unwrap(raw,dt);
+                last_gate=cap_b;
+                r.gate_last_raw=raw;
+                r.gate_last=gate;
+                r.last_sr=TIM3->SR;
+                if(cap_a!=cap_b || !e02_within(gate,p.width_cycles,4u)) {
+                    ++r.gate_bad;
+                } else {
+                    ++r.gate_valid;
+                    extrema(gate,&r.gate_min,&r.gate_max);
+                }
+                if(!e02_within(dt,p.width_cycles,bound)) {
+                    r.status=E02_TIMING; break;
+                }
             }
-            rise_cap=cap; rise_time=now; last_edge=now; ++r.rises;
-        }
-        if(sr&TIM_SR_CC2IF) {
-            uint16_t cap=(uint16_t)TIM3->CCR2;
-            if(r.rises!=r.falls+1u) { r.status=E02_ORDER; break; }
-            uint32_t dt=e02_unwrap((uint16_t)(cap-rise_cap),now-rise_time);
-            extrema(dt,&r.width_min,&r.width_max);
-            ++r.falls; last_edge=now;
-            if(!near(dt,p.width_cycles)) { r.status=E02_TIMING; break; }
         }
         if((uint32_t)(now-last_edge)>p.period+E02_CLOCK/2u) {
             r.status=E02_TIMEOUT; break;
         }
     }
-    /* After the final falling edge the next master edge is at least
-     * half a period away. Stop master first, then disable slave/output. */
     stop_test();
     if(r.status==E02_RUNNING) r.status=E02_PASS;
     return r;
@@ -176,8 +205,11 @@ int main(void)
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    tim_test_version=1;
-    for(uint32_t i=0;i<E02_COUNT;++i) {
+    tim_test_version=2;
+    uint32_t dwt_start=DWT->CYCCNT;
+    for(unsigned i=0;i<32u;++i) __NOP();
+    if(DWT->CYCCNT==dwt_start) tim_test_fatal=E02_DWT;
+    for(uint32_t i=0;i<E02_COUNT && !tim_test_fatal;++i) {
         tim_test_index=i;
         tim_test_results[i]=run_profile(profiles[i]);
         if(tim_test_results[i].status!=E02_PASS) {
