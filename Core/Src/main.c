@@ -1,4 +1,4 @@
-/* E04B: isolated legacy TIM2 / ADC / UART DMA load experiment.
+/* E05: isolated legacy TIM2 / ADC / UART DMA load experiment.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
@@ -6,7 +6,8 @@
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
 #define SW_E04_FAST_CRC 1
-#include "strobe_wire.h"
+#define SW_E05_TYPES 1
+#include "e05_wire.h"
 #pragma GCC pop_options
 
 void SystemClock_Config(void);
@@ -14,14 +15,15 @@ static void MX_ADC2_Init(void);
 void sync_tim2_irq(void);
 enum {S_PENDING=0,S_RUNNING=1,S_PASS=2,S_PLAN=3,S_INIT=4,S_ADC_OVR=5,
       S_DMA=6,S_LATE=7,S_TIMEOUT=8,S_COUNT=9,S_EDGE=10,S_WINDOW=11,
-      S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16};
-typedef struct {uint32_t chz,us,pulses,baud,wave_hz,rx_hz,pulse_stream,expect_drop;} Profile;
+      S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16,S_CAPTURE=17};
+typedef struct {uint32_t chz,us,pulses,baud,wave_hz,rx_hz,pulse_stream,expect_drop,capture_hz;} Profile;
+static const uint32_t expected_capture_pairs[]={0u,4u,6u,6u,3u};
 static const Profile profiles[]={
-    {20000u,10u,400u,115200u,0u,10u,0u,0u},
-    {20000u,2475u,600u,115200u,500u,10u,1u,0u},
-    {20000u,2475u,600u,1000000u,10000u,100u,1u,0u},
-    {20000u,2475u,600u,1000000u,20000u,100u,1u,1u},
-    {50u,800000u,3u,1000000u,10000u,100u,1u,0u}
+    {20000u,10u,400u,115200u,0u,10u,1u,0u,0u},
+    {20000u,10u,400u,1000000u,10000u,100u,1u,0u,2u},
+    {20000u,2475u,600u,1000000u,10000u,100u,1u,0u,2u},
+    {20000u,2475u,600u,1000000u,20000u,100u,1u,1u,2u},
+    {50u,800000u,3u,1000000u,10000u,100u,1u,0u,2u}
 };
 #define NPROFILES (sizeof profiles/sizeof profiles[0])
 #define NWIN 8u
@@ -50,12 +52,14 @@ typedef struct {
     uint32_t pulses_measured,pulses_empty,pulse_samples_min,pulse_samples_max,pulse_samples_total;
     uint32_t edge_queue_peak,edge_queue_overflow,edge_order_bad;
     uint32_t wave_samples,pulse_records,wave_samples_drop;
-    uint32_t offered[3],queued[3],dropped[3],sent[3],tx_bytes,tx_bytes_active;
+    uint32_t offered[4],queued[4],dropped[4],sent[4],tx_bytes,tx_bytes_active;
     uint32_t high_peak,wave_peak,tx_irq_count,tx_errors,drain_ticks;
     uint32_t rx_frames,rx_errors,rx_gaps,schedule_missed,max_comm_cycles;
     uint32_t max_load_cycles,phase_ambiguous;
     uint64_t sum_current,sum_raw_product;
     uint32_t last_pulse_samples,last_ipeak,last_bus_first,last_bus_last,last_bus_min,last_col_peak;
+    uint32_t capture_hz,capture_requested,capture_pairs,capture_skipped,capture_edges;
+    uint32_t capture_samples,capture_chunks,capture_bad,cap_peak,packet_bad;
 } WorkStats;
 typedef struct {uint32_t boundary,rising;} EdgeEvent;
 typedef struct {uint8_t len,kind,n,data[SW_MAX_WIRE];} TxFrame;
@@ -63,15 +67,22 @@ typedef struct {uint32_t head,tail;TxFrame q[E04_QCAP];} TxQueue;
 static WorkStats work;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
-static TxQueue tx_high,tx_wave;
+static TxQueue tx_high,tx_wave,tx_cap;
 static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYLOAD];
 static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
+static uint32_t wave_since,pulse_since;
 static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
 static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_rx,next_rx_diag,work_start;
 static SWParser rx_parser;
 static SWPeer rx_peer;
 static E04Pulse pulse;
-static uint32_t pulse_active;
+static uint32_t pulse_active,pulse_first_scan;
+static uint64_t pulse_product_start;
+typedef struct {uint32_t state,id,pulse_id,anchor,rising,offset;uint16_t sample[E05_CAP_N][3];} CaptureSlot;
+static CaptureSlot cap[2]; /* one reserved pair: rising and falling */
+static uint32_t cap_selected,next_cap,cap_next_tx;
+volatile uint16_t tele_example[2][E05_CAP_N][3];
+volatile uint32_t tele_example_anchor[2];
 void load_tx_irq(void);
 typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 volatile uint32_t load_test_version,load_test_done,load_test_fatal,load_test_index;
@@ -160,8 +171,8 @@ void sync_tim2_irq(void)
 }
 
 /* Experiment-only UART DMA: GPIO PB6/PB7 remain analog, USART2 untouched.
- * 126-byte envelopes exercise the frozen COBS/CRC implementation; custom
- * contents are never routed to the physical link or interpreted as control. */
+ * New typed raw-data envelopes use the shared COBS/CRC implementation;
+ * never routed to the physical link or interpreted as control. */
 static int uart_start(uint32_t baud)
 {
     LL_APB2_GRP1_ForceReset(LL_APB2_GRP1_PERIPH_USART1);
@@ -215,10 +226,15 @@ static __attribute__((optimize("O2"))) void tx_service(void)
         LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
         ++work.sent[tx_kind];work.tx_bytes+=tx_len;transmitting=0;
     }
-    TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:&tx_wave;
+    /* A capture pair is bursty; pace at most one 126-byte capture
+       frame per 10 ms, below the feasible 1 Mbaud spare capacity. */
+    uint32_t now=DWT->CYCCNT;
+    TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:
+        tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0?&tx_cap:&tx_wave;
     if(q->head==q->tail)return;
     TxFrame *f=&q->q[q->tail&(E04_QCAP-1u)];
     tx_kind=f->kind;tx_len=f->len;
+    if(q==&tx_cap)cap_next_tx=now+SYNC_CLOCK/100u;
     memcpy(tx_buffer,f->data,tx_len);++q->tail;
     tx_dma_done=0;LL_DMA_ClearFlag_GI3(DMA1);LL_USART_ClearFlag_TC(USART1);
     LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)tx_buffer,
@@ -229,7 +245,7 @@ static __attribute__((optimize("O2"))) void tx_service(void)
 static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t type,const uint8_t *p,uint32_t n,uint32_t now)
 {
     ++work.offered[kind];
-    TxQueue *q=kind==2u?&tx_wave:&tx_high;
+    TxQueue *q=kind==2u?&tx_wave:kind==3u?&tx_cap:&tx_high;
     uint32_t used=q->head-q->tail;
     if(used>=E04_QCAP) {
         ++work.dropped[kind];if(kind==2u)work.wave_samples_drop+=n;
@@ -239,31 +255,42 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
     f->kind=(uint8_t)kind;f->n=(uint8_t)n;
     f->len=sw_encode(type,(uint16_t)tx_seq++,(now-work_start)/150000u,0xE0400001u,p,f->data);
     if(!f->len){++tx_irq_errors;return;}
+    /* Verify every new packet's actual bytes in this isolated test.
+       The real remote receiver is not yet involved. */
+    if(kind){
+        SWFrame decoded;
+        if(sw_decode(f->data,(uint8_t)(f->len-1u),&decoded)!=SW_OK||
+           decoded.type!=type||memcmp(decoded.p,p,sw_len(type))||
+           !e05_payload_valid(type,decoded.p)){
+            ++work.packet_bad;return;
+        }
+    }
     ++q->head;++work.queued[kind];
     if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
+    else if(kind==3u){if(used+1u>work.cap_peak)work.cap_peak=used+1u;}
     else if(used+1u>work.high_peak)work.high_peak=used+1u;
 }
 static __attribute__((optimize("O2"))) void wave_flush(uint32_t now)
 {
     if(!wave_n)return;
-    wave_p[1]=(uint8_t)wave_n;
-    offer(2u,SW_TELEMETRY,wave_p,wave_n,now);wave_n=0;
+    wave_p[6]=(uint8_t)wave_n;
+    offer(2u,SW_WAVE,wave_p,wave_n,now);wave_n=0;
 }
 static __attribute__((optimize("O2"))) void pulse_flush(uint32_t now)
 {
     if(!pulse_n)return;
-    pulse_p[1]=(uint8_t)pulse_n;
-    offer(1u,SW_TELEMETRY,pulse_p,pulse_n,now);pulse_n=0;
+    pulse_p[0]=(uint8_t)pulse_n;
+    offer(1u,SW_PULSE,pulse_p,pulse_n,now);pulse_n=0;
 }
 static __attribute__((optimize("O2"))) void wave_add(uint32_t seq,const uint16_t *v)
 {
     if(!wave_n){
-        memset(wave_p,0,sizeof wave_p);wave_p[0]=0xE4;
-        sw_put32(wave_p+2,seq);sw_put16(wave_p+6,(uint16_t)wave_step);
+        memset(wave_p,0,sizeof wave_p);wave_since=DWT->CYCCNT;
+        sw_put32(wave_p,seq);sw_put16(wave_p+4,(uint16_t)wave_step);
     }
-    for(unsigned c=0;c<3u;++c)sw_put16(wave_p+8u+6u*wave_n+2u*c,v[c]);
+    e05_scan_put(wave_p+8u+6u*wave_n,v);
     ++wave_n;++work.wave_samples;
-    if(wave_n==E04_WAVE_SAMPLES)wave_flush(DWT->CYCCNT);
+    if(wave_n==E05_WAVE_N)wave_flush(DWT->CYCCNT);
 }
 static __attribute__((optimize("O2"))) void pulse_finish(void)
 {
@@ -277,14 +304,60 @@ static __attribute__((optimize("O2"))) void pulse_finish(void)
     work.last_bus_first=pulse.bus_first;work.last_bus_last=pulse.bus_last;
     work.last_bus_min=n?pulse.bus_min:0;work.last_col_peak=pulse.col_peak;
     if(!work.pulse_stream)return;
-    if(!pulse_n){memset(pulse_p,0,sizeof pulse_p);pulse_p[0]=0xE5;}
-    uint8_t *p=pulse_p+8u+16u*pulse_n;
-    sw_put16(p,(uint16_t)work.pulses_measured);sw_put32(p+2,n);
-    sw_put16(p+6,(uint16_t)pulse.ipeak);sw_put16(p+8,(uint16_t)pulse.bus_first);
-    sw_put16(p+10,(uint16_t)pulse.bus_last);sw_put16(p+12,(uint16_t)(n?pulse.bus_min:0));
-    sw_put16(p+14,(uint16_t)pulse.col_peak);
+    if(!pulse_n){memset(pulse_p,0,sizeof pulse_p);pulse_since=DWT->CYCCNT;}
+    uint8_t *p=pulse_p+4u+E05_PULSE_BYTES*pulse_n;
+    e05_pulse_put(p,work.pulses_measured,pulse_first_scan,n,(uint16_t)pulse.ipeak,
+        (uint16_t)pulse.bus_first,(uint16_t)pulse.bus_last,(uint16_t)(n?pulse.bus_min:0),
+        (uint16_t)pulse.col_peak,work.sum_raw_product-pulse_product_start);
     ++pulse_n;++work.pulse_records;
-    if(pulse_n==E04_PULSE_RECORDS)pulse_flush(DWT->CYCCNT);
+    if(pulse_n==E05_PULSE_N)pulse_flush(DWT->CYCCNT);
+}
+/* Admission reserves both slots for a selected pulse. No blocking to
+ * wait for UART resources. The one-half lag means complete edge windows
+ * are already in mirror, including the post-trigger samples. */
+static __attribute__((optimize("O2"))) void capture_add(unsigned slot,uint32_t anchor,uint32_t rising)
+{
+    CaptureSlot *s=&cap[slot];
+    if(!e05_copy_capture(s->sample,mirror,anchor,frontier)){++work.capture_bad;s->state=0;return;}
+    s->id=2u*work.capture_pairs-(rising?1u:0u);
+    s->pulse_id=work.pulses_measured+1u;s->anchor=anchor;s->rising=rising;
+    s->offset=0;s->state=2u;
+    ++work.capture_edges;work.capture_samples+=E05_CAP_N;
+    if(active_profile==1u&&work.capture_pairs==1u){
+        tele_example_anchor[slot]=anchor;
+        for(unsigned k=0;k<E05_CAP_N;++k)
+            for(unsigned c=0;c<3u;++c)tele_example[slot][k][c]=s->sample[k][c];
+    }
+}
+static __attribute__((optimize("O2"))) void capture_on_edge(EdgeEvent e)
+{
+    if(!work.capture_hz)return;
+    uint32_t anchor=e.rising?e.boundary-1u:e.boundary+2u;
+    if(e.rising){
+        if(anchor<next_cap)return;
+        next_cap=anchor+SYNC_RATE/work.capture_hz;
+        ++work.capture_requested;
+        if(cap[0].state||cap[1].state){++work.capture_skipped;return;}
+        ++work.capture_pairs;cap_selected=1u;cap[1].state=1u;
+        capture_add(0u,anchor,1u);
+    }else if(cap_selected){
+        capture_add(1u,anchor,0u);cap_selected=0;
+    }
+}
+static __attribute__((optimize("O2"))) void capture_service(void)
+{
+    if(tx_cap.head-tx_cap.tail>=E04_QCAP)return;
+    for(unsigned k=0;k<2u;++k){
+        CaptureSlot *s=&cap[k];
+        if(s->state!=2u)continue;
+        uint8_t p[SW_MAX_PAYLOAD];
+        unsigned n=e05_capture_pack(p,s->id,s->pulse_id,s->anchor,s->rising,s->offset,s->sample);
+        if(!n){++work.capture_bad;s->state=0;return;}
+        offer(3u,SW_CAPTURE,p,n,DWT->CYCCNT);
+        ++work.capture_chunks;s->offset+=n;
+        if(s->offset==E05_CAP_N)s->state=0;
+        return; /* bounded work per call */
+    }
 }
 /* Classify one already copied half, deliberately one half behind frontier,
  * so edge metadata is published before any candidate scan is consumed. */
@@ -305,8 +378,10 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
                 break;
             }
             if(e.boundary<i)++work.edge_order_bad;
+            capture_on_edge(e);
             if(e.rising) {
                 if(pulse_active)++work.edge_order_bad;
+                pulse_first_scan=e.boundary;pulse_product_start=work.sum_raw_product;
                 pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
             } else {
                 if(!pulse_active)++work.edge_order_bad;
@@ -371,17 +446,22 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     }
     if(due(now,&next_rx,SYNC_CLOCK/work.rx_hz))rx_once(SW_SETTINGS,now);
     if(due(now,&next_rx_diag,SYNC_CLOCK))rx_once(SW_DIAG,now);
-    tx_service();
+    /* Avoid holding a slow pulse record until three pulses arrive. */
+    if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
+    if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
+    capture_service();tx_service();
     uint32_t dt=DWT->CYCCNT-t;
     if(dt>work.max_comm_cycles)work.max_comm_cycles=dt;
 }
 static void work_reset(const Profile *p)
 {
     memset(&work,0,sizeof work);work.baud=p->baud;work.wave_hz=p->wave_hz;
-    work.rx_hz=p->rx_hz;work.pulse_stream=p->pulse_stream;work.expect_drop=p->expect_drop;
+    work.rx_hz=p->rx_hz;work.pulse_stream=p->pulse_stream;work.expect_drop=p->expect_drop;work.capture_hz=p->capture_hz;
     work.pulse_samples_min=UINT32_MAX;
     edge_head=edge_tail=edge_peak=edge_overflow=0;
-    tx_high.head=tx_high.tail=tx_wave.head=tx_wave.tail=0;
+    tx_high.head=tx_high.tail=tx_wave.head=tx_wave.tail=tx_cap.head=tx_cap.tail=0;
+    cap[0].state=cap[1].state=cap_selected=next_cap=0;
+    pulse_first_scan=0;pulse_product_start=0;
     wave_n=pulse_n=next_wave=transmitting=tx_kind=tx_len=0;
     tx_seq=rx_seq=tx_dma_done=tx_irq_errors=tx_irq_count=pulse_active=0;
     wave_step=e04_wave_step(p->wave_hz);
@@ -392,8 +472,10 @@ static int work_drain(void)
     uint32_t t=DWT->CYCCNT;
     work.elapsed_ticks=t-work_start;work.tx_bytes_active=work.tx_bytes;
     wave_flush(t);pulse_flush(t);
-    while(transmitting||tx_high.head!=tx_high.tail||tx_wave.head!=tx_wave.tail) {
-        tx_service();
+    if(cap_selected||cap[0].state==1u||cap[1].state==1u)return 0;
+    while(transmitting||tx_high.head!=tx_high.tail||tx_wave.head!=tx_wave.tail||
+          tx_cap.head!=tx_cap.tail||cap[0].state==2u||cap[1].state==2u) {
+        capture_service();tx_service();
         if(tx_irq_errors||(uint32_t)(DWT->CYCCNT-t)>SYNC_CLOCK/2u)return 0;
     }
     work.drain_ticks=DWT->CYCCNT-t;
@@ -564,7 +646,7 @@ static Result run(uint32_t id)
     timer_config(&p);
     if(!uart_start(pr.baud)){r.status=S_UART;goto end;}
     if(loaded&&!adc_arm()){r.status=S_INIT;goto end;}
-    work_start=DWT->CYCCNT;
+    work_start=DWT->CYCCNT;cap_next_tx=work_start;
     next_tele=next_diag=next_rx=next_rx_diag=work_start;
     TIM3->CR1=TIM_CR1_CEN;
     uint32_t last=DWT->CYCCNT,first=0,start=last,started=0,tail=0;
@@ -574,7 +656,8 @@ static Result run(uint32_t id)
         if(loaded)r.status=block(&r,&a,&last,&first);
         if(r.status!=S_RUNNING)break;
         comm_service();
-        if(tx_irq_errors){r.status=S_UART;break;}
+        if(tx_irq_errors||work.packet_bad){r.status=S_UART;break;}
+        if(work.capture_bad||work.capture_skipped||work.dropped[3]){r.status=S_CAPTURE;break;}
         if(work.rx_errors||work.rx_gaps){r.status=S_RX;break;}
         if(edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]){
             r.status=S_WORK;break;
@@ -619,9 +702,13 @@ end:
            work.wave_samples!=expected_wave||work.pulse_records!=(pr.pulse_stream?pr.pulses:0u)||
            work.dropped[0]||work.dropped[1]||
            ((work.dropped[2]!=0u)!=pr.expect_drop)||work.schedule_missed)r.status=S_WORK;
-        for(unsigned k=0;k<3u;++k)
+        for(unsigned k=0;k<4u;++k)
             if(work.offered[k]!=work.queued[k]+work.dropped[k]||work.sent[k]!=work.queued[k])r.status=S_UART;
-        if(work.tx_errors||work.tx_irq_count!=work.sent[0]+work.sent[1]+work.sent[2])r.status=S_UART;
+        if(work.tx_errors||work.packet_bad||work.tx_irq_count!=work.sent[0]+work.sent[1]+work.sent[2]+work.sent[3])r.status=S_UART;
+        if(work.capture_bad||work.capture_skipped||work.dropped[3]||cap_selected||cap[0].state||cap[1].state||
+           work.capture_pairs!=expected_capture_pairs[id]||work.capture_pairs!=work.capture_requested||work.capture_edges!=2u*work.capture_pairs||
+           work.capture_samples!=E05_CAP_N*work.capture_edges||work.capture_chunks!=E05_CAP_CHUNKS*work.capture_edges||
+           work.sent[3]!=work.capture_chunks||((work.capture_pairs!=0u)!=(pr.capture_hz!=0u)))r.status=S_CAPTURE;
         if(!work.rx_frames||work.rx_errors||work.rx_gaps)r.status=S_RX;
     }
     load_work_results[id]=work;
@@ -651,7 +738,7 @@ int main(void)
     NVIC_SetPriority(DMA1_Channel3_IRQn,2);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=2;
+    load_test_version=3;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
