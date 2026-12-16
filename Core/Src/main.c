@@ -1,13 +1,13 @@
-/* E05: isolated legacy TIM2 / ADC / UART DMA load experiment.
+/* E05B: isolated legacy TIM2 / ADC / physical UART DMA link experiment.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
-#define SW_E04_FAST_CRC 1
-#define SW_E05_TYPES 1
-#include "e05_wire.h"
+#include "e05b_link.h"
+#define LINK_RX_N 512u
+#include "e05b_dma.h"
 #pragma GCC pop_options
 
 void SystemClock_Config(void);
@@ -15,7 +15,7 @@ static void MX_ADC2_Init(void);
 void sync_tim2_irq(void);
 enum {S_PENDING=0,S_RUNNING=1,S_PASS=2,S_PLAN=3,S_INIT=4,S_ADC_OVR=5,
       S_DMA=6,S_LATE=7,S_TIMEOUT=8,S_COUNT=9,S_EDGE=10,S_WINDOW=11,
-      S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16,S_CAPTURE=17};
+      S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16,S_CAPTURE=17,S_LINK=18};
 typedef struct {uint32_t chz,us,pulses,baud,wave_hz,rx_hz,pulse_stream,expect_drop,capture_hz;} Profile;
 static const uint32_t expected_capture_pairs[]={0u,4u,6u,6u,3u};
 static const Profile profiles[]={
@@ -60,9 +60,11 @@ typedef struct {
     uint32_t last_pulse_samples,last_ipeak,last_bus_first,last_bus_last,last_bus_min,last_col_peak;
     uint32_t capture_hz,capture_requested,capture_pairs,capture_skipped,capture_edges;
     uint32_t capture_samples,capture_chunks,capture_bad,cap_peak,packet_bad;
+    uint32_t link_hash,link_ready,link_report,link_remote_status,link_remote_errors,link_probes;
+    uint32_t link_rx_peak,link_dma_bad,link_hw_bad,link_overruns,link_snap_bad,link_ack_timeout;
 } WorkStats;
 typedef struct {uint32_t boundary,rising;} EdgeEvent;
-typedef struct {uint8_t len,kind,n,data[SW_MAX_WIRE];} TxFrame;
+typedef struct {uint8_t type,kind,n,data[SW_MAX_PAYLOAD];} TxFrame;
 typedef struct {uint32_t head,tail;TxFrame q[E04_QCAP];} TxQueue;
 static WorkStats work;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
@@ -72,9 +74,10 @@ static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYL
 static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
 static uint32_t wave_since,pulse_since;
 static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
-static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_rx,next_rx_diag,work_start;
+static uint32_t tx_seq,rx_seq,next_tele,next_diag,work_start;
+static uint8_t link_expected_marker[80];
+static uint32_t link_want,link_got,link_rx_time_base;
 static SWParser rx_parser;
-static SWPeer rx_peer;
 static E04Pulse pulse;
 static uint32_t pulse_active,pulse_first_scan;
 static uint64_t pulse_product_start;
@@ -170,9 +173,8 @@ void sync_tim2_irq(void)
     if(cycles>edge.max_isr_cycles)edge.max_isr_cycles=cycles;
 }
 
-/* Experiment-only UART DMA: GPIO PB6/PB7 remain analog, USART2 untouched.
- * New typed raw-data envelopes use the shared COBS/CRC implementation;
- * never routed to the physical link or interpreted as control. */
+/* Physical USART1 PB6/PB7, USART2 untouched, test-only traffic.
+ * No normal settings/supply/lamp control dispatch. */
 static int uart_start(uint32_t baud)
 {
     LL_APB2_GRP1_ForceReset(LL_APB2_GRP1_PERIPH_USART1);
@@ -181,7 +183,7 @@ static int uart_start(uint32_t baud)
     LL_USART_InitTypeDef u={0};
     u.PrescalerValue=LL_USART_PRESCALER_DIV1;u.BaudRate=baud;
     u.DataWidth=LL_USART_DATAWIDTH_8B;u.StopBits=LL_USART_STOPBITS_1;
-    u.Parity=LL_USART_PARITY_NONE;u.TransferDirection=LL_USART_DIRECTION_TX;
+    u.Parity=LL_USART_PARITY_NONE;u.TransferDirection=LL_USART_DIRECTION_TX_RX;
     u.HardwareFlowControl=LL_USART_HWCONTROL_NONE;u.OverSampling=LL_USART_OVERSAMPLING_16;
     if(LL_USART_Init(USART1,&u)!=SUCCESS)return 0;
     LL_USART_DisableFIFO(USART1);LL_USART_ConfigAsyncMode(USART1);
@@ -201,10 +203,12 @@ static int uart_start(uint32_t baud)
     NVIC_EnableIRQ(DMA1_Channel3_IRQn);
     LL_USART_EnableDMAReq_TX(USART1);LL_USART_Enable(USART1);
     uint32_t t=DWT->CYCCNT;
-    while(!LL_USART_IsActiveFlag_TEACK(USART1))
+    while(!LL_USART_IsActiveFlag_TEACK(USART1)||!LL_USART_IsActiveFlag_REACK(USART1))
         if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS)return 0;
+    link_rx_start();LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_6,LL_GPIO_MODE_ALTERNATE);
     return 1;
 }
+void load_rx_irq(void){link_rx_handle_irq();}
 void load_tx_irq(void)
 {
     if(LL_DMA_IsActiveFlag_TE3(DMA1))++tx_irq_errors;
@@ -213,7 +217,7 @@ void load_tx_irq(void)
 }
 static void uart_stop(void)
 {
-    NVIC_DisableIRQ(DMA1_Channel3_IRQn);
+    link_rx_stop();NVIC_DisableIRQ(DMA1_Channel3_IRQn);
     LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
     LL_DMA_ClearFlag_GI3(DMA1);
     LL_USART_DisableDMAReq_TX(USART1);LL_USART_Disable(USART1);
@@ -233,9 +237,19 @@ static __attribute__((optimize("O2"))) void tx_service(void)
         tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0?&tx_cap:&tx_wave;
     if(q->head==q->tail)return;
     TxFrame *f=&q->q[q->tail&(E04_QCAP-1u)];
-    tx_kind=f->kind;tx_len=f->len;
+    tx_kind=f->kind;
+    /* Sequence and envelope uptime assigned in actual transmission order. */
+    tx_len=sw_encode(f->type,(uint16_t)tx_seq++,(now-work_start)/150000u,
+                     link_boot(active_profile,0),f->data,tx_buffer);
+    if(!tx_len){++tx_irq_errors;return;}
+    SWFrame check;
+    if(sw_decode(tx_buffer,(uint8_t)(tx_len-1u),&check)!=SW_OK||
+       check.type!=f->type||memcmp(check.p,f->data,sw_len(f->type))){
+        ++work.packet_bad;return;
+    }
+    work.link_hash=link_hash(work.link_hash,f->type,f->data);
     if(q==&tx_cap)cap_next_tx=now+SYNC_CLOCK/100u;
-    memcpy(tx_buffer,f->data,tx_len);++q->tail;
+    ++q->tail;
     tx_dma_done=0;LL_DMA_ClearFlag_GI3(DMA1);LL_USART_ClearFlag_TC(USART1);
     LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)tx_buffer,
         (uint32_t)&USART1->TDR,LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
@@ -252,19 +266,10 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
         return;
     }
     TxFrame *f=&q->q[q->head&(E04_QCAP-1u)];
-    f->kind=(uint8_t)kind;f->n=(uint8_t)n;
-    f->len=sw_encode(type,(uint16_t)tx_seq++,(now-work_start)/150000u,0xE0400001u,p,f->data);
-    if(!f->len){++tx_irq_errors;return;}
-    /* Verify every new packet's actual bytes in this isolated test.
-       The real remote receiver is not yet involved. */
-    if(kind){
-        SWFrame decoded;
-        if(sw_decode(f->data,(uint8_t)(f->len-1u),&decoded)!=SW_OK||
-           decoded.type!=type||memcmp(decoded.p,p,sw_len(type))||
-           !e05_payload_valid(type,decoded.p)){
-            ++work.packet_bad;return;
-        }
-    }
+    (void)now;
+    f->kind=(uint8_t)kind;f->n=(uint8_t)n;f->type=type;
+    if(kind&&!e05_payload_valid(type,p)){++work.packet_bad;return;}
+    memcpy(f->data,p,sw_len(type));
     ++q->head;++work.queued[kind];
     if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
     else if(kind==3u){if(used+1u>work.cap_peak)work.cap_peak=used+1u;}
@@ -405,27 +410,78 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
         i=stop;
     }
 }
-/* Software-fed input exercises the actual wire parser and peer checking;
- * it does not invoke settings handling, nor measure physical UART RX. */
-static __attribute__((optimize("O2"))) void rx_once(uint8_t type,uint32_t now)
+/* Physical reverse probes and marker ACKs; no settings or controls. */
+static __attribute__((optimize("O2"))) void link_poll(void)
 {
-    uint8_t p[SW_MAX_PAYLOAD]={0},b[SW_MAX_WIRE];SWFrame f;
-    uint32_t ms=(now-work_start)/150000u;
-    if(type==SW_SETTINGS){
-        sw_put32(p,1u);sw_put32(p+8,20u);sw_put16(p+12,100u);
-        sw_put16(p+14,600u);sw_put16(p+16,400u);
+    uint32_t n=link_rx_available();
+    if(n>64u)n=64u;
+    for(uint32_t i=0;i<n;++i){
+        SWFrame f;
+        uint8_t st=sw_byte(&rx_parser,link_rx_byte(),(uint16_t)((DWT->CYCCNT-link_rx_time_base)/150000u),&f);
+        if(st==SW_NONE)continue;
+        if(st!=SW_OK){++work.rx_errors;continue;}
+        if(f.boot!=link_boot(active_profile,1)||f.seq!=(uint16_t)rx_seq++){
+            ++work.rx_gaps;continue;
+        }
+        if(f.type==SW_LINK_PROBE){
+            if(!work.link_ready||work.link_report||
+               !link_probe_valid(f.p,active_profile,work.rx_frames+1u))++work.rx_errors;
+            else ++work.rx_frames;
+        }else if(f.type==SW_LINK_MARK){
+            if(link_got||!link_want||!link_marker_valid(f.p,(uint8_t)link_want,active_profile)||
+               memcmp(f.p+8,link_expected_marker+8,64u)){
+                ++work.rx_errors;continue;
+            }
+            work.link_remote_status=f.p[6];work.link_remote_errors=sw_get32(f.p+76);
+            work.link_probes=sw_get32(f.p+72);
+            link_got=1u;
+        }else ++work.rx_errors;
     }
-    uint8_t n=sw_encode(type,(uint16_t)rx_seq++,ms,0xE0400002u,p,b);
-    uint8_t st=SW_NONE;
-    for(uint32_t j=0;j<n;++j) {
-        uint8_t v=sw_byte(&rx_parser,b[j],(uint16_t)ms,&f);
-        if(v!=SW_NONE)st=v;
+    (void)link_rx_available();
+    work.link_rx_peak=link_rx_peak;work.link_dma_bad=link_rx_dma_bad;
+    work.link_overruns=link_rx_overruns;work.link_hw_bad=link_rx_hw_bad;work.link_snap_bad=link_rx_snap_bad;
+}
+static int link_rx_failed(void)
+{
+    return work.rx_errors||work.rx_gaps||work.link_dma_bad||work.link_overruns||
+           work.link_hw_bad||work.link_snap_bad;
+}
+/* Polled short test markers only while acquisition and queued TX are stopped.
+ * Data frames still use the existing DMA path, with independent byte counts. */
+static int link_marker_exchange(uint8_t op,uint8_t expect)
+{
+    uint8_t b[SW_MAX_WIRE];uint32_t t=DWT->CYCCNT;
+    link_marker(link_expected_marker,op,active_profile);
+    if(op==LINK_END){
+        for(unsigned k=0;k<4;++k)sw_put32(link_expected_marker+32u+4u*k,work.sent[k]);
+        sw_put32(link_expected_marker+48,work.tx_bytes);sw_put32(link_expected_marker+52,work.pulse_records);
+        sw_put32(link_expected_marker+56,work.wave_samples);sw_put32(link_expected_marker+60,work.wave_samples_drop);
+        sw_put32(link_expected_marker+64,work.capture_samples);sw_put32(link_expected_marker+68,work.link_hash);
     }
-    bool changed;
-    if(st!=SW_OK||f.type!=type||
-       !sw_peer_accept(&rx_peer,&f,&work.rx_gaps,&changed)||
-       (type==SW_SETTINGS&&!sw_settings_valid(f.p)))++work.rx_errors;
-    else ++work.rx_frames;
+    link_want=expect;link_got=0;
+    uint8_t len=sw_encode(SW_LINK_MARK,(uint16_t)tx_seq++,op==LINK_BEGIN?0u:(t-work_start)/150000u,
+                         link_boot(active_profile,0),link_expected_marker,b);
+    if(!len)return 0;
+    LL_USART_ClearFlag_TC(USART1);
+    for(unsigned i=0;i<len;++i){
+        while(!LL_USART_IsActiveFlag_TXE_TXFNF(USART1)){
+            link_poll();if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS)return 0;
+        }
+        LL_USART_TransmitData8(USART1,b[i]);
+    }
+    while(!LL_USART_IsActiveFlag_TC(USART1)){
+        link_poll();if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS)return 0;
+    }
+    while(!link_got){
+        link_poll();
+        if(link_rx_failed())return 0;
+        if((uint32_t)(DWT->CYCCNT-t)>2u*SYNC_CLOCK){++work.link_ack_timeout;return 0;}
+    }
+    link_want=0;
+    if(work.link_remote_status||work.link_remote_errors||link_rx_failed())return 0;
+    if(expect==LINK_READY){if(work.link_probes)return 0;work.link_ready=1u;}
+    else {if(work.link_probes!=work.rx_frames)return 0;work.link_report=1u;}
+    return 1;
 }
 static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint32_t delta)
 {
@@ -444,8 +500,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         if(due(now,&next_tele,SYNC_CLOCK/20u))offer(0u,SW_TELEMETRY,p,0,now);
         if(due(now,&next_diag,SYNC_CLOCK))offer(0u,SW_DIAG,p,0,now);
     }
-    if(due(now,&next_rx,SYNC_CLOCK/work.rx_hz))rx_once(SW_SETTINGS,now);
-    if(due(now,&next_rx_diag,SYNC_CLOCK))rx_once(SW_DIAG,now);
+    link_poll();
     /* Avoid holding a slow pulse record until three pulses arrive. */
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
@@ -465,7 +520,7 @@ static void work_reset(const Profile *p)
     wave_n=pulse_n=next_wave=transmitting=tx_kind=tx_len=0;
     tx_seq=rx_seq=tx_dma_done=tx_irq_errors=tx_irq_count=pulse_active=0;
     wave_step=e04_wave_step(p->wave_hz);
-    rx_parser=(SWParser){0};rx_peer=(SWPeer){0};
+    rx_parser=(SWParser){0};link_want=link_got=0;link_rx_time_base=DWT->CYCCNT;work.link_hash=LINK_HASH_INIT;
 }
 static int work_drain(void)
 {
@@ -475,8 +530,8 @@ static int work_drain(void)
     if(cap_selected||cap[0].state==1u||cap[1].state==1u)return 0;
     while(transmitting||tx_high.head!=tx_high.tail||tx_wave.head!=tx_wave.tail||
           tx_cap.head!=tx_cap.tail||cap[0].state==2u||cap[1].state==2u) {
-        capture_service();tx_service();
-        if(tx_irq_errors||(uint32_t)(DWT->CYCCNT-t)>SYNC_CLOCK/2u)return 0;
+        capture_service();tx_service();link_poll();
+        if(link_rx_failed()||tx_irq_errors||(uint32_t)(DWT->CYCCNT-t)>SYNC_CLOCK/2u)return 0;
     }
     work.drain_ticks=DWT->CYCCNT-t;
     return 1;
@@ -645,9 +700,11 @@ static Result run(uint32_t id)
     work_reset(&pr);
     timer_config(&p);
     if(!uart_start(pr.baud)){r.status=S_UART;goto end;}
+    work_start=DWT->CYCCNT;
+    if(!link_marker_exchange(LINK_BEGIN,LINK_READY)){r.status=S_LINK;goto end;}
     if(loaded&&!adc_arm()){r.status=S_INIT;goto end;}
     work_start=DWT->CYCCNT;cap_next_tx=work_start;
-    next_tele=next_diag=next_rx=next_rx_diag=work_start;
+    next_tele=next_diag=work_start;
     TIM3->CR1=TIM_CR1_CEN;
     uint32_t last=DWT->CYCCNT,first=0,start=last,started=0,tail=0;
     uint32_t timeout=(uint32_t)((uint64_t)p.period*(pr.pulses-1u)+p.width+SYNC_CLOCK);
@@ -658,7 +715,7 @@ static Result run(uint32_t id)
         comm_service();
         if(tx_irq_errors||work.packet_bad){r.status=S_UART;break;}
         if(work.capture_bad||work.capture_skipped||work.dropped[3]){r.status=S_CAPTURE;break;}
-        if(work.rx_errors||work.rx_gaps){r.status=S_RX;break;}
+        if(link_rx_failed()){r.status=S_RX;break;}
         if(edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]){
             r.status=S_WORK;break;
         }
@@ -681,6 +738,7 @@ end:
     stop_timers();
     if(loaded && !adc_stop())r.status=S_INIT;
     if(r.status==S_PASS&&!work_drain())r.status=S_UART;
+    if(r.status==S_PASS&&!link_marker_exchange(LINK_END,LINK_REPORT))r.status=S_LINK;
     uart_stop();
     work.edge_queue_peak=edge_peak;work.edge_queue_overflow=edge_overflow;
     work.tx_irq_count=tx_irq_count;work.tx_errors=tx_irq_errors;
@@ -709,7 +767,7 @@ end:
            work.capture_pairs!=expected_capture_pairs[id]||work.capture_pairs!=work.capture_requested||work.capture_edges!=2u*work.capture_pairs||
            work.capture_samples!=E05_CAP_N*work.capture_edges||work.capture_chunks!=E05_CAP_CHUNKS*work.capture_edges||
            work.sent[3]!=work.capture_chunks||((work.capture_pairs!=0u)!=(pr.capture_hz!=0u)))r.status=S_CAPTURE;
-        if(!work.rx_frames||work.rx_errors||work.rx_gaps)r.status=S_RX;
+        if(!work.rx_frames||link_rx_failed()||!work.link_ready||!work.link_report||work.link_probes!=work.rx_frames)r.status=S_RX;
     }
     load_work_results[id]=work;
     return r;
@@ -724,10 +782,8 @@ int main(void)
     LL_GPIO_SetPinSpeed(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_SPEED_FREQ_HIGH);
     LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_PWR);
     LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_SYSCFG|LL_APB2_GRP1_PERIPH_USART1);
-    /* No external UART output/input: explicitly keep both UART pin pairs analog. */
-    LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOB);
-    LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_6,LL_GPIO_MODE_ANALOG);
-    LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_7,LL_GPIO_MODE_ANALOG);
+    /* Actual HMI link: idle TX until test UART enabled. Supply UART stays analog. */
+    link_rx_gpio();
     LL_GPIO_SetPinMode(GPIOA,LL_GPIO_PIN_2,LL_GPIO_MODE_ANALOG);
     LL_GPIO_SetPinMode(GPIOA,LL_GPIO_PIN_3,LL_GPIO_MODE_ANALOG);
     LL_PWR_DisableUCPDDeadBattery();SystemClock_Config();
@@ -736,9 +792,10 @@ int main(void)
     NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
     NVIC_SetPriority(TIM2_IRQn,0);
     NVIC_SetPriority(DMA1_Channel3_IRQn,2);
+    NVIC_SetPriority(DMA1_Channel4_IRQn,1);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=3;
+    load_test_version=4;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
@@ -751,6 +808,7 @@ int main(void)
         load_test_index=i;load_test_results[i]=run(i);
         if(load_test_results[i].status!=S_PASS){load_test_fatal=load_test_results[i].status;break;}
         load_test_index=i+1u;
+        LL_mDelay(150); /* receiver has finished ACK and changed baud */
     }
 done:
     stop_timers();uart_stop();load_test_done=1;
