@@ -83,3 +83,29 @@ p adc_test_results
 Expected version=2, done=1, fatal=0, selfcheck=1, index=16. If done=0, restart and allow longer without halting; do not interpret interrupted timing. Individual rate/processing failures acceptable. For passed statistics profiles, bus_samples is scans in modes 1–3, scans/4 in mode 4. Bus mean = sum[0]/bus_samples; current/collector mean = sum[1 or 2]/scans. Mode 0 and failed cases have zero stats and bus_samples. Compare max_process_cycles against half-buffer budget = 256 * 150000000 / rate_hz; at 500k=76800, 600k=64000, 625k=61440, 652173≈58880 cycles. Goal provisional <=50% of deadline at 500–600 kSPS/channel for tested kernels, not a system guarantee. E01C analogue settling and subsequent timing/load tests remain separate.
 
 E01B CI verification: exact source commit 20a9bf088834181defaf37a2dd26ef6817cd0f48 passed native regressions and pinned ARM compile/link, zero warnings, FLASH 17320/65536 B, static SRAM 7448/32768 B. Run https://github.com/FLRHW/Strobe_main_source/actions/runs/49864213946. Subsequent changes documentation only. Hardware results and runtime selfcheck pending; ready for isolated bench procedure, not operational/HV-on testing.
+
+
+## 2026-12-16 — E01B hardware results (owner GDB output)
+
+Version-2 result array has all 16 entries terminal: 15 pass, one expected reference O0 deadline failure. Individual outputs of version/done/fatal/selfcheck/index were not included in the paste; execution of profiles implies the software selfcheck gate was passed, but explicit scalar values not recorded. E01B bench conditions presumed same as instructed (HV off/discharged, unchanged Debug); owner explicitly confirmed these for E01A only.
+
+| Profile | Rate Hz | Mode | Status | Measured Hz | Max process cycles | Max interval cycles | Max ADC codes | Sum | Bus samples |
+|---:|---:|---:|---:|---:|---:|---:|---|---|---:|
+| 0 | 500000 | 0 | 2 | 500000 | 64 | 76894 | 0,0,0 | 0,0,0 | 0 |
+| 1 | 500000 | 1 | 2 | 499999 | 64441 | 76941 | 3,5,6 | 27315,27,57 | 1048576 |
+| 2 | 500000 | 2 | 2 | 500000 | 20097 | 76896 | 4,4,6 | 15280,11,41 | 1048576 |
+| 3 | 500000 | 3 | 2 | 499999 | 7684 | 76902 | 3,4,4 | 22110,11,53 | 1048576 |
+| 4 | 500000 | 4 | 2 | 499999 | 7221 | 76905 | 3,4,6 | 5629,21,54 | 262144 |
+| 5 | 600000 | 0 | 2 | 600000 | 59 | 64118 | 0,0,0 | 0,0,0 | 0 |
+| 6 | 600000 | 1 | 5 | 0 | 64454 | 0 | 0,0,0 | 0,0,0 | 0 |
+| 7 | 600000 | 2 | 2 | 600000 | 20092 | 64134 | 4,4,7 | 22056,15,80 | 1048576 |
+| 8 | 600000 | 3 | 2 | 600000 | 7704 | 64149 | 3,4,6 | 23821,17,94 | 1048576 |
+| 9 | 600000 | 4 | 2 | 600000 | 7218 | 64139 | 2,3,3 | 4713,12,35 | 262144 |
+| 10 | 625000 | 0 | 2 | 625000 | 64 | 61598 | 0,0,0 | 0,0,0 | 0 |
+| 11 | 625000 | 3 | 2 | 625000 | 7702 | 61633 | 4,4,7 | 15247,13,40 | 1048576 |
+| 12 | 625000 | 4 | 2 | 625000 | 7224 | 61617 | 2,4,6 | 4096,12,47 | 262144 |
+| 13 | 652173 | 0 | 2 | 652174 | 59 | 59078 | 0,0,0 | 0,0,0 | 0 |
+| 14 | 652173 | 3 | 2 | 652174 | 7712 | 58957 | 4,4,6 | 18720,25,91 | 1048576 |
+| 15 | 652173 | 4 | 2 | 652173 | 7219 | 58932 | 2,4,6 | 5496,9,117 | 262144 |
+
+All profiles 12.5 acquisition cycles, all min codes 0; all successful profiles 4096 blocks/1048576 scans; profile 6 zero accepted blocks/scans. No reported ADC OVR or DMA TE. At 500 kSPS, reference O2 3.21x faster than reference O0; unrolled O2 8.39x faster than reference O0 (7684 cycles/256 scans). At 600 kSPS unrolled full stats 7704/64000 = 12.04% of block budget, bus/4 7218/64000 = 11.28%; bus/4 saves only 486 cycles (~6.3% of kernel or 0.76 percentage points of block budget). At 652.17 kSPS full stats 7712/58880 = 13.10%. Provisional 50% processing target exceeded for tested near-zero inputs; not total CPU utilization, not worst-case dynamic input or integrated firmware load. Polling consumes remaining time in this experiment; interrupt/block-driven processing to be validated. No need to discard bus samples for this statistics kernel; retention/telemetry decimation remains useful, and critical samples/peaks must be preserved. Nominal 50 MHz ADC, 12.5 sample + 12.5 conversion cycles x3 = 1.5 us scan, theoretical 666.7 kSPS before overhead; 652.17 kSPS has only ~33 ns nominal margin. Recommend 500–600 kSPS candidate pending E01C safe nonzero/differing input settling and dynamic timing validation; do not select final rate yet. E01C fixture/access and modified analogue component values to be established before testing. No HV-on testing or source/protocol changes authorized by results.
