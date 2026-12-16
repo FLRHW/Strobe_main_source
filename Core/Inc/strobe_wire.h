@@ -17,9 +17,23 @@ static inline void sw_put32(uint8_t *p,uint32_t x){sw_put16(p,(uint16_t)x);sw_pu
 static inline uint8_t sw_len(uint8_t type){
     switch(type){case SW_SETTINGS:return 18;case SW_TELEMETRY:return 110;case SW_DIAG:return 40;default:return 0;}
 }
+/* Optional experiment-only arithmetic CRC-CCITT-FALSE byte step.
+ * Same initial value, polynomial and byte order as the original loop.
+ * Default path remains unchanged; E04B tests all state/byte combinations. */
+#ifdef SW_E04_FAST_CRC
+static inline uint16_t sw_crc_fast_step(uint16_t c,uint8_t b){
+    uint32_t x=(uint32_t)(c>>8)^b;
+    x^=x>>4;
+    return (uint16_t)(((uint32_t)c<<8)^(x<<12)^(x<<5)^x);
+}
+#endif
 static inline uint16_t sw_crc(const uint8_t *p,uint8_t n){
     uint16_t c=0xffffu;
+#ifdef SW_E04_FAST_CRC
+    for(uint8_t i=0;i<n;++i)c=sw_crc_fast_step(c,p[i]);
+#else
     for(uint8_t i=0;i<n;++i){c^=(uint16_t)p[i]<<8;for(uint8_t j=0;j<8;++j)c=(uint16_t)((c&0x8000u)?((uint32_t)c<<1)^0x1021u:(uint32_t)c<<1);}
+#endif
     return c;
 }
 static inline uint8_t sw_encode(uint8_t type,uint16_t seq,uint32_t uptime,uint32_t boot,const uint8_t *p,uint8_t out[SW_MAX_WIRE]){
