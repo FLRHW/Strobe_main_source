@@ -148,3 +148,9 @@ p adc_test_index
 p adc_test_results
 ```
 Expected 3,1,0,1,62. If result array truncated, set print elements 0 then print again. Output includes status, round, test_id, rate_hz, sample_cycles_x2[3], scans, measured_hz, max_process_cycles, min/max/mean_milli/sd_milli[3]. Start with de-energized baseline; subsequent fixed nonzero stimulus runs only under owner's independently verified bench protections. Record actual stimulus and conditions for each result set. No current gain/dynamic accuracy claim from near-zero current. No dev2, HMI or protocol changes.
+
+## E01C implementation and CI — 2026-12-16
+
+Source 2aa9ba6a77d2920e108cef724ee7f8abd2766964 on adc. Owner requested lamp enable held low, hardware protections independently handled; analogue access inconvenient, bus/collector stimulus available, current near zero. PA11 GPIO low early in main before clock config, no timer output mux or normal application. Reset/boot pin state not guaranteed by firmware. E01C version 3, 62 results, two reversed-order rounds of 15 tests each interleaved with 50 kSPS 247.5-cycle reference; >=20 ms warmup and >=250 ms acquisition per entry. Full-rate mean/SD/extrema; startup arithmetic selfcheck. See current E01C procedure in docs/ADC_TEST.md. CI https://github.com/FLRHW/Strobe_main_source/actions/runs/49875049631 passed native regressions and ARM build, zero warnings, FLASH 18308/65536, static SRAM 11688/32768. Hardware verification pending; de-energized baseline first, owner handles independent protection. No dev2/HMI/protocol changes.
+
+---
