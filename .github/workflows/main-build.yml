@@ -6,6 +6,7 @@ on:
       - dev2
       - adc
       - tim
+      - sync
       - 'dev2-check/**'
     paths:
       - 'Core/**'
@@ -56,6 +57,8 @@ jobs:
           "$RUNNER_TEMP/test-request"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e02_timing.c -o "$RUNNER_TEMP/test-e02"
           "$RUNNER_TEMP/test-e02"
+          gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e03_sync.c -o "$RUNNER_TEMP/test-e03"
+          "$RUNNER_TEMP/test-e03"
 
       - name: Install pinned Arm GNU Toolchain
         shell: bash
