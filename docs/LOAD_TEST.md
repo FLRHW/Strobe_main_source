@@ -1,5 +1,43 @@
 # E04 — representative combined acquisition, pulse and UART workload (load branch)
 
+## E04B v2 hardware acceptance — 2026-12-16
+
+Owner returned full GDB results (Pasted text(5).txt), version 2, done=1, fatal=0, index=5 and status=2 on all profiles. E04B exact tested source/workflow 90a75383d1523623548aa2fd73e01533d0a9c94f, same E04 scope. PA11 commanded low, PA8 dummy output only, UART pins unmuxed, bench deenergized configuration inferred from procedure, not independently confirmed.
+
+| Profile | E04 block max cycles | E04B block max cycles | E04B deadline % | E04B slack us | E04B stats/mirror cycles | E04B load cycles | E04B comm cycles |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 32876 | 15040 | 19.58 | 411.73 | 14727 | 1025 | 25474 |
+| 1 | 67394 | 27828 | 36.23 | 326.48 | 13884 | 14942 | 25572 |
+| 2 | 69712 | 30212 | 39.34 | 310.59 | 13884 | 17468 | 25464 |
+| 3 | 70728 | 30810 | 40.12 | 306.60 | 14109 | 17909 | 25472 |
+| 4 | 54866 | 25311 | 32.96 | 343.26 | 13171 | 12386 | 25472 |
+
+All nominal rates 499999–500000 scans/s, 7948288 scans (23844864 conversions), no acquisition error flags, max DMA lag 1, max trigger lead 305 vs v1 343. No predicted/observed deadline failures. Worst block cycle reduction 56.44%, 471.52us → 205.40us, 40.48us → 306.60us remaining; complete pass well below 60–70% goal. Separate max workload reduced 54891 → 17909 cycles (67.37%), comm 47726 → 25572 (46.42%), stats/mirror 17318 → 14727 (14.96%). Service duration is not average CPU load or a guaranteed worst-case bound; separate comm maximum not additive as a measured coincident maximum.
+
+| ID | Scans | Period min–max ticks | Width min–max ticks | ISR max ticks | Phase clear / ambiguous | Interior samples/pulse | Windows complete |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1008384 | 750002–750012 | 1498–1521 | 840 | 537 / 263 | 2–3 | 8 |
+| 1 | 1509632 | 750003–750012 | 371260–371269 | 863 | 798 / 402 | 1234–1235 | 8 |
+| 2 | 1509632 | 750001–750016 | 371257–371271 | 847 | 794 / 406 | 1234–1235 | 8 |
+| 3 | 1509632 | 750002–750012 | 371259–371269 | 849 | 805 / 395 | 1234–1235 | 8 |
+| 4 | 2411008 | 300000002–300000009 | 120000011–120000018 | 843 | 0 / 6 | 399997 | 6 |
+
+2203/2203 pulses counted, 4406 edges, 38 windows completed / 0 lost. Zero empty pulses, ISR overrun, scan count bad, edge order/queue overflow. Max ISR 863 ticks (~5.75us), same as E04; max absolute requested width error 21 ticks (140ns), not vs corrected ARR. Max period error vs programmed 8 ticks (~53.3ns). 2934 clear phase and 1472 ambiguous; last profile 6/6 ambiguous vs 0/6 in E04 due differing relative phases observed, not a count error; interior sample count identical. Raw readings near zero; no dynamic pulse or actual aperture/physical edge validation.
+
+| ID | UART baud | Requested waveform scans/s | Generated / dropped | Retained scans/s incl drain | Active TX utilisation | Wave queue peak | RX frames |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 115200 | 0 | 0 / 0 | 0 | 22.96% | 0 | 24 |
+| 1 | 115200 | 500 | 1510 / 0 | 500.11 | 92.29% | 1 | 35 |
+| 2 | 1000000 | 10000 | 30188 / 0 | 9998.10 | 85.41% | 2 | 306 |
+| 3 | 1000000 | 20000 | 60376 / 25096 | 11684.50 | 98.43% | 8 | 306 |
+| 4 | 1000000 | 10000 | 48216 / 0 | 9998.91 | 81.30% | 2 | 488 |
+
+All offered=queued+dropped and sent=queued; high queue peak 2, zero ordinary or pulse frame losses, all 1803 enabled pulse records sent internally. TX IRQ counts 44/260/2052/2370/3117 equal sent totals. Zero TX, injected RX parser/gap/schedule errors. Profile 3 intentionally overloaded: 1569 waveform frames and 25096 waveform scans dropped (41.57% vs v1 42.42%), retained ~11685/s vs v1 ~11513/s. Utilisation from tx_bytes_active/elapsed and nominal baud/10; retained sample rate includes drained queued frames. Physical UART/HMI receiver and RX DMA not tested.
+
+**Decision:** accept E04B scoped hardware feasibility, retain original validated pulse-generation logic and 500k ADC baseline, no further micro-optimization needed currently. Recommend moving towards E05: design production telemetry grouping (per-pulse metrics, slow state/status, decimated continuous three-channel waveform and optional full-rate triggered capture), stage real-link testing separately from dynamic analog validation and live parameter/limit enforcement. Continuous 10k scans/s means 100us spacing and cannot resolve a 10us pulse; triggered capture needs a bounded window/rate and explicit timing metadata. Actual calibrated in-pulse measurement, peak accuracy, timing aperture, divider replacement/calibration and hardware protections still open. No firmware changes, no merge or change to dev2/adc/tim/sync/HMI/GUI; await owner authorization.
+
+---
+
 ## E04B v2 processing optimization — 2026-12-16
 
 Owner authorised E04B after E04 v1 scoped bench acceptance. Experimental `load` branch only; E04 v1 baseline retained at 85bda0dcf1bbdbba2bb96b6b0fe514189a3276ac. Tested E04B revision 90a75383d1523623548aa2fd73e01533d0a9c94f, main.c commit 544d23e128699138d0f16100d6a8c0312589b582. All five profiles, sample rate/ADC/TIM2/TIM3/TIM4 configuration, pulse generation ISR and edge metadata, guard boundaries, mirror retention, window capture, synthetic RX schedule, UART baud/framing/envelope, priority queues, overload policy, and GDB result layouts retained. PA11 commanded low, PA8 dummy, UART pins analog and no external serial traffic. No normal application or control dispatch. Same isolated/discharged nonenergized bench setup; no stimulus. Reset/programming pin state and hardware protections are not verified.
