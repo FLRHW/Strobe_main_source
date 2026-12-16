@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 enum { SW_SETTINGS=0x35, SW_TELEMETRY=0x36, SW_DIAG=0x33, SW_CONTROL=0x34,
+       SW_PULSE=0x37, SW_WAVE=0x38, SW_CAPTURE=0x39,
        SW_CAP_MIN=1, SW_CAP_MAX=60000, SW_CAP_DEFAULT=400,
        SW_HEADER=12, SW_MAX_PAYLOAD=110, SW_MAX_RAW=124, SW_MAX_WIRE=128 };
 enum { SW_NONE=0, SW_OK, SW_FRAME_ERROR, SW_CRC_ERROR, SW_TYPE_ERROR };
@@ -15,7 +16,11 @@ static inline uint32_t sw_get32(const uint8_t *p){return (uint32_t)sw_get16(p)|(
 static inline void sw_put16(uint8_t *p,uint16_t x){p[0]=(uint8_t)x;p[1]=(uint8_t)(x>>8);}
 static inline void sw_put32(uint8_t *p,uint32_t x){sw_put16(p,(uint16_t)x);sw_put16(p+2,(uint16_t)(x>>16));}
 static inline uint8_t sw_len(uint8_t type){
-    switch(type){case SW_SETTINGS:return 18;case SW_TELEMETRY:return 110;case SW_DIAG:return 40;default:return 0;}
+    switch(type){case SW_SETTINGS:return 18;case SW_TELEMETRY:return 110;case SW_DIAG:return 40;
+#ifdef SW_E05_TYPES
+        case SW_PULSE:return 100;case SW_WAVE:return 104;case SW_CAPTURE:return 110;
+#endif
+        default:return 0;}
 }
 /* Optional experiment-only arithmetic CRC-CCITT-FALSE byte step.
  * Same initial value, polynomial and byte order as the original loop.
