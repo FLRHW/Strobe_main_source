@@ -181,3 +181,34 @@ Owner reports no voltage applied. GDB done=1, fatal=0, selfcheck=1, index=62; ve
 Reference ID 0: 12544 scans each, measured 50000 Hz, 16 per round, chronological bus means R1 [6,2,4,3,3,6,10,6,6,6,8,10,8,5,3,6], R2 [5,7,9,9,10,12,10,6,8,9,9,6,6,6,3,5]. All current/collector reference means round to zero. Reference bus SD R1 [77,47,64,50,51,80,101,77,77,77,88,101,89,67,58,77], R2 [67,83,94,94,100,106,98,78,88,95,93,76,74,73,55,73]. Reference bus max=1 all. Occasional reference collector max 6 and current max 1. Reference bus mean average 0.006625 counts, range 0.002–0.012. Highest observed max across entire run bus/current/collector=3/4/6. At shortest acquisition (2.5 cycles) small repeatable positive current/collector mean (0.0015/0.0095 counts averaged), not meaningful settling evidence at zero. At 12.5 cycles bus mean averaged over rounds 0.0075/0.007/0.012/0.0195/0.0145/0.0185/0.0215 at 50/100/250/400/500/600/652.17 kSPS. Zero floor clips negative excursions; reported SD is not unbiased noise estimate. No settling, gain, dynamic response or protection validation from zero stimulus.
 
 11705 cycles = 78.03 us, 15.24%/18.29%/19.88% of half-buffer budget at 500/600/652.17 kSPS. E01B 600k full-rate min/max/sum 7704 cycles; square sums increase observed cost by 52%, still well within deadline. Not total CPU load or worst-case. Baseline accepted; no firmware changes needed. Nonzero stimulus data pending under owner's independently verified protections; record actual applied voltage, keep same image and settings. No claim that physical PA11 state was measured.
+
+
+## 2026-12-16 — E01C nonzero bus stimulus results
+
+Owner reports initial 603.8 V drifting toward 602.9 V over 30 s. Circuit clarification: collector tied to lamp and floating except divider, expected near zero, as is current (no separate current stimulus). All 62 entries status=2; done=1, fatal=0, selfcheck=1, index=62. GDB version symbol not found, result layout matches E01C v3. 2,555,392 retained scans, 7,666,176 conversions, 11705 max processing cycles for every profile. No reported OVR/TE/late/timeout/rate failure. No physical lamp-enable measurement reported.
+
+All table values in ADC counts, not milli counts. Bus delta is test mean minus arithmetic mean of immediately preceding/following reference means in same round. Current and collector means are raw (not subtracted); reference current/collector means all round to zero.
+
+| ID | Bus delta R1 | Bus delta R2 | Current mean R1/R2 | Collector mean R1/R2 | Bus SD R1/R2 | Current SD R1/R2 | Current max R1/R2 | Collector max R1/R2 |
+|---:|---:|---:|---|---|---|---|---|---|
+| 1 | -1.7185 | -1.7385 | .628/.738 | .003/.010 | 1.164/1.114 | .497/.482 | 2/2 | 1/1 |
+| 2 | -.7085 | -.2620 | .002/.002 | 0/0 | 1.431/1.217 | .048/.038 | 1/1 | 2/0 |
+| 3 | -.4910 | -.2545 | 0/0 | 0/0 | 1.160/1.169 | 0/0 | 0/0 | 0/0 |
+| 4 | .3710 | -.1175 | 0/0 | 0/0 | 1.066/1.219 | 0/0 | 0/0 | 0/0 |
+| 5 | -.1935 | -.1225 | 0/0 | 0/0 | 1.188/1.160 | 0/0 | 0/0 | 0/0 |
+| 6 | .1290 | 0 | 0/0 | 0/0 | 1.648/1.186 | 0/0 | 0/0 | 0/0 |
+| 7 | -.5890 | -.6035 | 0/0 | 0/0 | 1.161/1.191 | .010/.008 | 1/1 | 7/1 |
+| 8 | -.2225 | -.1165 | .001/.001 | 0/0 | 1.190/1.304 | .024/.028 | 1/1 | 0/2 |
+| 9 | .4070 | -.3365 | .006/.005 | 0/0 | 1.325/1.170 | .079/.069 | 5/1 | 0/2 |
+| 10 | -.1695 | .0320 | .013/.011 | 0/0 | 1.179/1.264 | .113/.105 | 2/1 | 2/2 |
+| 11 | .0995 | .0985 | .028/.031 | 0/0 | 1.316/1.187 | .164/.174 | 4/2 | 2/5 |
+| 12 | -.0395 | .1810 | .056/.049 | 0/0 | 1.247/1.120 | .230/.216 | 4/2 | 2/7 |
+| 13 | .2005 | .0515 | .017/.023 | 0/0 | 1.291/1.231 | .128/.150 | 3/1 | 2/1 |
+| 14 | -.4265 | .1780 | .004/.006 | 0/0 | 1.468/1.139 | .063/.078 | 2/5 | 1/6 |
+| 15 | -.1075 | -.4380 | .010/.023 | 0/0 | 1.429/1.188 | .098/.149 | 2/1 | 0/1 |
+
+Reference bus means in chronological order, R1 [2328.991,2328.706,2328.493,2327.909,2327.401,2327.264,2328.496,2327.936,2327.675,2327.849,2327.566,2327.729,2327.566,2327.861,2328.898,2329.487]; R2 [2329.771,2329.873,2329.671,2329.676,2329.396,2329.579,2329.223,2328.644,2328.749,2329.020,2329.540,2329.715,2328.770,2329.285,2328.719,2329.728]. Range 2327.264–2329.873, mean 2328.72456. Reference variation is nonmonotonic despite reported overall supply drift; interpolation is approximate and sub-count differences should not be overinterpreted. Approx 0.259 V/count inferred from stimulus, not calibrated. Overall raw min/max bus 2322/2340, current 0/5, collector 0/7. Bus SD about 1.1–1.65 counts, includes supply variation and ADC/AFE noise. Zero-clipped current/collector SD not unbiased noise estimates.
+
+At 50k, 2.5 cycles yields repeatable bus deficit -1.7285 counts and current mean .683 counts (zero stimulus baseline .0015), consistent with incomplete settling and possible inter-channel coupling. 6.5 cycles greatly improves, 12.5 cycles bus delta -.37275, current mean rounds to zero. At 12.5 cycles, bus delta at 500/600/652.17k averages -.06875/+.099/+.07075 counts; no significant rate-dependent bus degradation resolved. Current mean at 50/100/250/400/500/600/652.17k = 0/0/.001/.0055/.012/.0295/.0525 counts; reproducible rate dependence, consistent with coupling/recovery but mechanism not isolated. Collector mean rounds to zero except 2.5-cycle test; rare peaks not proof of coupling. At 500k, extending bus/current/collector individually gives mean current .020/.005/.0165 vs .012 baseline. Current extension reduces average positive reading ~58%, but rare peaks persist (max 5), not proof of worst-case improvement.
+
+Provisional operating candidate 500 kSPS/ch, bus/current/collector acquisition 12.5/24.5/12.5 cycles. Nominal 87 ADC cycles/scan = 1.74 us at 50 MHz, 2 us period, 260 ns nominal slack; 600k cannot fit this mixed timing. Baseline all 12.5 at 600k remains alternate if future validation supports it. No final accuracy or protection claim; current gain/dynamic and collector nonzero settling untested, actual transient response and ADC/edge timing remain to validate. No additional energized static test required at present; next proposed E02 hardware timing with HV off/discharged, independent inhibition. No source/HMI/dev2/protocol changes.
