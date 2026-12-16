@@ -1,5 +1,11 @@
 # Session state — Strobe main firmware
 
+## E01C implementation and CI — 2026-12-16
+
+Source 2aa9ba6a77d2920e108cef724ee7f8abd2766964 on adc. Owner requested lamp enable held low, hardware protections independently handled; analogue access inconvenient, bus/collector stimulus available, current near zero. PA11 GPIO low early in main before clock config, no timer output mux or normal application. Reset/boot pin state not guaranteed by firmware. E01C version 3, 62 results, two reversed-order rounds of 15 tests each interleaved with 50 kSPS 247.5-cycle reference; >=20 ms warmup and >=250 ms acquisition per entry. Full-rate mean/SD/extrema; startup arithmetic selfcheck. See current E01C procedure in docs/ADC_TEST.md. CI https://github.com/FLRHW/Strobe_main_source/actions/runs/49875049631 passed native regressions and ARM build, zero warnings, FLASH 18308/65536, static SRAM 11688/32768. Hardware verification pending; de-energized baseline first, owner handles independent protection. No dev2/HMI/protocol changes.
+
+---
+
 ## 2026-12-16 — E01B hardware throughput milestone
 
 Owner supplied all 16 E01B result entries; 15 pass, reference O0 at 600 kSPS expected status 5. Full-rate unrolled O2 passed 500/600/625/652.17 kSPS/channel, 1048576 scans each; 600 kSPS 7704 cycles/64000 block budget (12.04%), 652.17 kSPS 7712/58880 (13.10%). Bus/4 saves only ~6% kernel time; retain full-rate bus processing provisionally, decimate retention/telemetry as appropriate. Full results in docs/ADC_TEST.md. Near-zero inputs, no independent timing reference, no operational load; scalar GDB outputs omitted, selfcheck gate implicitly passed. E01B test conditions assumed as instructed, E01A explicitly confirmed. Candidate 500–600 kSPS pending analogue settling and timing tests, 652 kSPS near nominal ADC ceiling. E01C safe low-voltage stimulus/fixture next, no HV-on test. No source changes, dev2/HMI/protocol unchanged.
