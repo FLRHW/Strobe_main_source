@@ -52,3 +52,32 @@ Owner reported adc_test_fatal=0, adc_test_index=13; all 13 profiles attempted. a
 | 12 | 2 | 100000 | 95 | 1 | 100000 | 66153 | 384157 | 0,0,0 | 3,1,1 | 1900,1,1 |
 
 12/13 pass; DMA-only 600 kSPS/channel passes; full statistics 500 kSPS/channel passes. Profile 9 status 5 is consistent with 66158 processing cycles > 64000 cycle half-buffer budget. At 500 kSPS full stats consumes ~86.2% of block deadline; at 400 kSPS ~68.9%; 250 kSPS ~43.1%. This is worst observed processing time fraction, not total CPU utilization (polling and other tasks excluded). No OVR/TE reported. Digital throughput milestone only: internal DWT rate is not an independent trigger count or external timing reference. No conclusion about absolute accuracy, high-amplitude input settling, dynamic response, pulse correlation, or operational firmware load. Next proposed step: repeat with confirmed compiler settings and optimized acquisition processing (e.g. -O2 for hot path), then safe known low-voltage nonzero/differing inputs and longer run; preserve 12.5-cycle sampling baseline. Do not infer safe operation at HV from these results. No source/protocol changes made for this record.
+
+
+## 2026-12-16 — E01B processing comparison (current adc firmware, version 2)
+
+Owner confirmed E01A HV supply off/discharged throughout, standard CubeIDE Debug without changing optimization (git pull/build/flash). E01A data above retained. E01B source commit 20a9bf088834181defaf37a2dd26ef6817cd0f48. This section supersedes the original E01A profile list, expected index and run time for the current branch. Same isolated/discharged HV, independently inhibited output and no operational application/HMI/protocol changes.
+
+Build using standard Debug, no project compiler changes. Function-local GCC optimize("O0") and optimize("O2") plus noinline provide controlled comparisons in the same image. Reference kernel moved into a function; measured time now includes dispatch/call overhead, so E01A exact cycle counts need not match. Mode 3 uses explicit per-channel local accumulators and removes the inner channel loop. Mode 4 processes bus only on every fourth scan (fixed phase), while current and collector remain full-rate. All three ADC conversions and DMA transfers still occur for every scan. Mode 4 is an efficiency experiment, not a validated policy for critical bus samples, peaks, or energy. No adaptive deadband yet.
+
+| Profiles | Requested Hz | stats modes |
+|---|---:|---|
+| 0–4 | 500000 | 0,1,2,3,4 |
+| 5–9 | 600000 | 0,1,2,3,4 |
+| 10–12 | 625000 | 0,3,4 |
+| 13–15 | 652173 | 0,3,4 |
+
+Mode 0 DMA only; 1 reference O0; 2 same reference O2; 3 unrolled O2; 4 unrolled O2 bus/4. All 12.5 ADC cycles; 256 scans per half, 4096 accepted halves per successful profile (1,048,576 scans). 32-bit sums bounded by 4095 * 1048576 = 4293918720 < UINT32_MAX. 652173 Hz corresponds to 230 timer ticks, nominal 652173.913 Hz. Near theoretical limit, failure is informative. Same DWT/OVR/TE/boundary checks as E01A; no independent trigger count. Timing excludes polling and other application tasks. Near-zero hardware readings do not bound worst-case processing under varying real signals.
+
+Before enabling acquisition, software selfcheck fills both DMA halves with deterministic differing values including 0 and 4095, compares cumulative min/max/sum for each processing kernel with independent full-rate or bus/4 reference. DMA disabled during check. This tests software arithmetic, not analogue performance or hardware timing. adc_test_selfcheck=1 pass, 2 fail; fatal=4 if failed (other fatal/status codes unchanged). adc_test_version=2 identifies E01B.
+
+Run uninterrupted at least 45 seconds from Resume, then suspend. GDB:
+```
+p adc_test_version
+p adc_test_done
+p adc_test_fatal
+p adc_test_selfcheck
+p adc_test_index
+p adc_test_results
+```
+Expected version=2, done=1, fatal=0, selfcheck=1, index=16. If done=0, restart and allow longer without halting; do not interpret interrupted timing. Individual rate/processing failures acceptable. For passed statistics profiles, bus_samples is scans in modes 1–3, scans/4 in mode 4. Bus mean = sum[0]/bus_samples; current/collector mean = sum[1 or 2]/scans. Mode 0 and failed cases have zero stats and bus_samples. Compare max_process_cycles against half-buffer budget = 256 * 150000000 / rate_hz; at 500k=76800, 600k=64000, 625k=61440, 652173≈58880 cycles. Goal provisional <=50% of deadline at 500–600 kSPS/channel for tested kernels, not a system guarantee. E01C analogue settling and subsequent timing/load tests remain separate.
