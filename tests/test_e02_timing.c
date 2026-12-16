@@ -22,5 +22,11 @@ int main(void)
         assert(e02_unwrap((uint16_t)v[i],v[i]+500u)==v[i]);
         assert(e02_unwrap((uint16_t)v[i],v[i]-500u)==v[i]);
     }
+    assert(e02_poll_bound(22u,45u)==53u);
+    assert(e02_poll_bound(45u,22u)==53u);
+    assert(e02_within(1450,1500,53) && e02_within(1553,1500,53));
+    assert(!e02_within(1446,1500,53) && !e02_within(1554,1500,53));
+    assert(e02_within(3000000020u,3000000000u,53));
+    assert(!e02_within(UINT32_MAX,1500u,53));
     puts("E02 timing arithmetic PASS");
 }
