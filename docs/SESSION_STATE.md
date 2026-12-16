@@ -1,5 +1,11 @@
 # Session state — Strobe main firmware
 
+## 2026-12-16 — E01A bench results and E01B implementation
+
+Owner confirms HV off/discharged throughout and unchanged standard CubeIDE Debug build. E01A all 13 attempted, fatal=0, 12 pass, DMA-only 600 kSPS/channel pass, full stats 500 kSPS pass, 600 kSPS full stats status 5 (66158 cycles vs 64000 deadline). Near-zero ADC values do not validate analogue settling. Complete results in docs/ADC_TEST.md. Owner authorizes E01B, not HV-on testing. E01B source 20a9bf088834181defaf37a2dd26ef6817cd0f48 on adc; version 2, 16 profiles, 4096 blocks/profile, 500/600/625/652.173 kSPS, 12.5 sampling cycles. Function-local O0/O2 reference comparison, O2 unrolled and bus/4 processing, deterministic two-half arithmetic selfcheck. Bus/4 is experimental only; acquisition/DMA unchanged. No change to dev2, HMI, protocol or lamp-inactive isolated bench constraints. CI run https://github.com/FLRHW/Strobe_main_source/actions/runs/49864213946; native regressions passed, target build pending at time of entry. Follow current E01B section of docs/ADC_TEST.md, wait 45 s, return GDB output. No flash until successful target build; hardware verification pending. E01C safe low-voltage settling, timing and operational load still open.
+
+---
+
 ## 2026-12-14 — E01 ADC experiment offline build accepted
 
 Exact CI source/workflow revision 41dd693bea887b12d6ee30100d5816f366cf58a8: https://github.com/FLRHW/Strobe_main_source/actions/runs/49252661936 (job 151526377211) SUCCESS, native regression suite and pinned ARM GNU 14.3.1 compile/link at existing -O0/no LTO, zero warnings; FLASH 15548/65536 B, static SRAM 7168/32768 B. Verified Core/Src/main.c blob 44699ec80d01f0cf1712dcc731da9ca87df3d31d identical between tested revision and adc branch after documentation-only commits. Native tests are baseline regressions, not an ADC hardware simulation. Ready for isolated low-voltage bench procedure docs/ADC_TEST.md; no hardware test yet, no binary artifact uploaded, no operation with HV active. Owner to return debugger result array and input conditions. dev2, HMI and protocol remain unchanged.
