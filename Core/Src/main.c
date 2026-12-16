@@ -65,37 +65,47 @@ static void MX_USART2_UART_Init(void);
 #define AT_CLOCK 150000000u
 #define AT_HALF_SCANS 256u
 #define AT_HALF_WORDS (AT_HALF_SCANS * 3u)
-#define AT_BLOCKS 1024u
+#define AT_BLOCKS 4096u
+/* 4096 * 256 * 4095 fits in uint32_t. */
+_Static_assert((uint64_t)AT_BLOCKS * AT_HALF_SCANS * 4095u <= UINT32_MAX, "statistics sum overflow");
+_Static_assert(AT_HALF_SCANS % 4u == 0u, "bus decimation requires complete groups");
 #define AT_TIMEOUT (AT_CLOCK / 5u)
 enum { AT_PENDING=0, AT_RUNNING=1, AT_PASS=2, AT_OVR=3, AT_DMA=4,
        AT_LATE=5, AT_TIMEOUT_ERR=6, AT_RATE=7, AT_INIT=8 };
 typedef struct {
     uint32_t rate, smp, sample_cycles_x2, stats;
 } at_profile_t;
+/* stats: 0 DMA only, 1 reference O0, 2 reference O2,
+   3 unrolled O2, 4 unrolled O2 with bus every fourth scan. */
 static const at_profile_t at_profiles[] = {
-    {100000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
-    {250000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
-    {400000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
     {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
-    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
-    {100000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
-    {250000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
-    {400000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
     {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
+    {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,2u},
+    {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,3u},
+    {500000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,4u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
     {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,1u},
-    {500000u, LL_ADC_SAMPLINGTIME_6CYCLES_5,13u,1u},
-    {250000u, LL_ADC_SAMPLINGTIME_24CYCLES_5,49u,1u},
-    {100000u, LL_ADC_SAMPLINGTIME_47CYCLES_5,95u,1u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,2u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,3u},
+    {600000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,4u},
+    {625000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {625000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,3u},
+    {625000u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,4u},
+    {652173u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,0u},
+    {652173u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,3u},
+    {652173u, LL_ADC_SAMPLINGTIME_12CYCLES_5,25u,4u},
 };
 #define AT_COUNT (sizeof(at_profiles)/sizeof(at_profiles[0]))
 typedef struct {
     uint32_t status, rate_hz, sample_cycles_x2, stats;
     uint32_t blocks, scans, measured_hz, max_process_cycles, max_interval_cycles;
     uint32_t min[3], max[3], sum[3];
+    uint32_t bus_samples;
 } at_result_t;
 /* Read via debugger ONLY after adc_test_done becomes nonzero. */
 volatile at_result_t adc_test_results[AT_COUNT];
 volatile uint32_t adc_test_done, adc_test_index, adc_test_fatal;
+volatile uint32_t adc_test_version=2u, adc_test_selfcheck;
 static volatile uint16_t at_dma[2u * AT_HALF_WORDS];
 
 static uint32_t at_stop(void)
@@ -152,6 +162,124 @@ static uint32_t at_start(const at_profile_t *p)
     return 1u;
 }
 
+
+/* Function-local optimization keeps CubeIDE Debug and CI flags unchanged.
+   noinline prevents the caller's optimization level from changing the comparison. */
+__attribute__((noinline,optimize("O0")))
+static void at_ref_o0(at_result_t *r,uint32_t off)
+{
+    for (uint32_t k=0;k<AT_HALF_WORDS;k+=3u) {
+        for (unsigned c=0;c<3;c++) {
+            uint32_t x=at_dma[off+k+c];
+            if (x<r->min[c]) r->min[c]=x;
+            if (x>r->max[c]) r->max[c]=x;
+            r->sum[c]+=x;
+        }
+    }
+}
+__attribute__((noinline,optimize("O2")))
+static void at_ref_o2(at_result_t *r,uint32_t off)
+{
+    for (uint32_t k=0;k<AT_HALF_WORDS;k+=3u) {
+        for (unsigned c=0;c<3;c++) {
+            uint32_t x=at_dma[off+k+c];
+            if (x<r->min[c]) r->min[c]=x;
+            if (x>r->max[c]) r->max[c]=x;
+            r->sum[c]+=x;
+        }
+    }
+}
+#define AT_ACC(c,expr) do { uint32_t x=(expr); \
+    if (x<lo##c) {lo##c=x;} if (x>hi##c) {hi##c=x;} sum##c+=x; } while (0)
+__attribute__((noinline,optimize("O2")))
+static void at_unroll(at_result_t *r,uint32_t off)
+{
+    uint32_t lo0=r->min[0],lo1=r->min[1],lo2=r->min[2];
+    uint32_t hi0=r->max[0],hi1=r->max[1],hi2=r->max[2];
+    uint32_t sum0=r->sum[0],sum1=r->sum[1],sum2=r->sum[2];
+    const volatile uint16_t *p=&at_dma[off];
+    for (uint32_t k=0;k<AT_HALF_SCANS;k+=1u) {
+        AT_ACC(0,p[0]);
+        AT_ACC(1,p[1]);
+        AT_ACC(2,p[2]);
+
+        p+=3u;
+    }
+    r->min[0]=lo0;r->min[1]=lo1;r->min[2]=lo2;
+    r->max[0]=hi0;r->max[1]=hi1;r->max[2]=hi2;
+    r->sum[0]=sum0;r->sum[1]=sum1;r->sum[2]=sum2;
+}
+__attribute__((noinline,optimize("O2")))
+static void at_bus4(at_result_t *r,uint32_t off)
+{
+    uint32_t lo0=r->min[0],lo1=r->min[1],lo2=r->min[2];
+    uint32_t hi0=r->max[0],hi1=r->max[1],hi2=r->max[2];
+    uint32_t sum0=r->sum[0],sum1=r->sum[1],sum2=r->sum[2];
+    const volatile uint16_t *p=&at_dma[off];
+    for (uint32_t k=0;k<AT_HALF_SCANS;k+=4u) {
+        AT_ACC(0,p[0]);
+        AT_ACC(1,p[1]);
+        AT_ACC(2,p[2]);
+        AT_ACC(1,p[4]); AT_ACC(2,p[5]);
+        AT_ACC(1,p[7]); AT_ACC(2,p[8]);
+        AT_ACC(1,p[10]); AT_ACC(2,p[11]);
+        p+=12u;
+    }
+    r->min[0]=lo0;r->min[1]=lo1;r->min[2]=lo2;
+    r->max[0]=hi0;r->max[1]=hi1;r->max[2]=hi2;
+    r->sum[0]=sum0;r->sum[1]=sum1;r->sum[2]=sum2;
+}
+#undef AT_ACC
+
+static void at_process(at_result_t *r,uint32_t off,uint32_t mode)
+{
+    switch (mode) {
+    case 1: at_ref_o0(r,off); break;
+    case 2: at_ref_o2(r,off); break;
+    case 3: at_unroll(r,off); break;
+    case 4: at_bus4(r,off); break;
+    default: break;
+    }
+}
+
+/* Deterministic nonzero software vectors, both DMA halves, accumulated
+   across two blocks. DMA is disabled during this check. */
+static uint32_t at_selfcheck(void)
+{
+    at_result_t full={0},thin={0},got[4]={{0}};
+    for (unsigned c=0;c<3;c++) {
+        full.min[c]=thin.min[c]=4095u;
+        for (unsigned m=0;m<4;m++) got[m].min[c]=4095u;
+    }
+    for (uint32_t k=0;k<2u*AT_HALF_SCANS;k++) {
+        for (unsigned c=0;c<3;c++) {
+            uint32_t x=(k*(37u+19u*c)+123u*c+17u)&4095u;
+            if (k==c) x=4095u;
+            if (k==AT_HALF_SCANS+c) x=0u;
+            at_dma[3u*k+c]=(uint16_t)x;
+            if (x<full.min[c]) full.min[c]=x;
+            if (x>full.max[c]) full.max[c]=x;
+            full.sum[c]+=x;
+            if (c!=0u || k%4u==0u) {
+                if (x<thin.min[c]) thin.min[c]=x;
+                if (x>thin.max[c]) thin.max[c]=x;
+                thin.sum[c]+=x;
+            }
+        }
+    }
+    for (unsigned m=0;m<4;m++) {
+        at_process(&got[m],0u,m+1u);
+        at_process(&got[m],AT_HALF_WORDS,m+1u);
+        const at_result_t *expected=(m==3u)?&thin:&full;
+        for (unsigned c=0;c<3;c++) {
+            if (got[m].min[c]!=expected->min[c] ||
+                got[m].max[c]!=expected->max[c] ||
+                got[m].sum[c]!=expected->sum[c]) return 0u;
+        }
+    }
+    return 1u;
+}
+
 static uint32_t at_case(uint32_t index)
 {
     const at_profile_t *p=&at_profiles[index];
@@ -189,16 +317,7 @@ static uint32_t at_case(uint32_t index)
         if (ht) LL_DMA_ClearFlag_HT2(DMA1); else LL_DMA_ClearFlag_TC2(DMA1);
         uint32_t off=ht ? 0u : AT_HALF_WORDS;
         uint32_t begin=DWT->CYCCNT;
-        if (p->stats) {
-            for (uint32_t k=0;k<AT_HALF_WORDS;k+=3u) {
-                for (unsigned c=0;c<3;c++) {
-                    uint32_t x=at_dma[off+k+c];
-                    if (x<r.min[c]) r.min[c]=x;
-                    if (x>r.max[c]) r.max[c]=x;
-                    r.sum[c]+=x;
-                }
-            }
-        }
+        at_process(&r,off,p->stats);
         uint32_t elapsed=DWT->CYCCNT-begin;
         if (elapsed>r.max_process_cycles) r.max_process_cycles=elapsed;
         /* Conservative: reject a block if next boundary occurred while
@@ -211,6 +330,7 @@ static uint32_t at_case(uint32_t index)
         ++r.blocks;
     }
     r.scans=r.blocks*AT_HALF_SCANS;
+    r.bus_samples=p->stats ? r.scans/(p->stats==4u?4u:1u) : 0u;
     if (r.blocks==AT_BLOCKS) {
         uint32_t ticks=last-first;
         if (ticks) r.measured_hz=(uint32_t)(((uint64_t)(AT_BLOCKS-1u)*
@@ -222,6 +342,7 @@ finish:
     /* Reject partial statistics if a failure occurred. */
     if (!p->stats || r.status!=AT_PASS) {
         for (unsigned c=0;c<3;c++) r.min[c]=r.max[c]=r.sum[c]=0u;
+        r.bus_samples=0u;
     }
     uint32_t stopped=at_stop();
     if (!stopped) r.status=AT_INIT;
@@ -257,6 +378,8 @@ static void adc_test_run(void)
         }
     }
     LL_mDelay(1);
+    adc_test_selfcheck=at_selfcheck()?1u:2u;
+    if (adc_test_selfcheck!=1u) {adc_test_fatal=4u;adc_test_done=1u;return;}
     for (adc_test_index=0u;adc_test_index<AT_COUNT;adc_test_index++) {
         if (!at_case(adc_test_index)) {adc_test_fatal=3u;break;}
     }
