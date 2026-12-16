@@ -9,6 +9,7 @@ on:
       - sync
       - load
       - tele
+      - link
       - 'dev2-check/**'
     paths:
       - 'Core/**'
@@ -68,6 +69,8 @@ jobs:
           python3 tests/test_e04b_replay.py
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e05_wire.c -o "$RUNNER_TEMP/test-e05"
           "$RUNNER_TEMP/test-e05"
+          gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e05b_link.c -o "$RUNNER_TEMP/test-e05b"
+          "$RUNNER_TEMP/test-e05b"
 
       - name: Install pinned Arm GNU Toolchain
         shell: bash
