@@ -54,6 +54,8 @@ jobs:
           "$RUNNER_TEMP/test-main"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_strobe_wire.c -o "$RUNNER_TEMP/test-wire"
           "$RUNNER_TEMP/test-wire"
+          gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -DSW_E04_FAST_CRC=1 -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_strobe_wire.c -o "$RUNNER_TEMP/test-wire-fast"
+          "$RUNNER_TEMP/test-wire-fast"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_strobe_request.c -o "$RUNNER_TEMP/test-request"
           "$RUNNER_TEMP/test-request"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e02_timing.c -o "$RUNNER_TEMP/test-e02"
@@ -62,6 +64,7 @@ jobs:
           "$RUNNER_TEMP/test-e03"
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e04_load.c -o "$RUNNER_TEMP/test-e04"
           "$RUNNER_TEMP/test-e04"
+          python3 tests/test_e04b_replay.py
 
       - name: Install pinned Arm GNU Toolchain
         shell: bash
