@@ -241,10 +241,11 @@ void DMA1_Channel4_IRQHandler(void)
 /**
   * @brief This function handles TIM2 global interrupt.
   */
+extern void sync_tim2_irq(void);
 void TIM2_IRQHandler(void)
 {
   /* USER CODE BEGIN TIM2_IRQn 0 */
-	uTIM2_IRQHandler();
+	sync_tim2_irq();
   /* USER CODE END TIM2_IRQn 0 */
   /* USER CODE BEGIN TIM2_IRQn 1 */
 
