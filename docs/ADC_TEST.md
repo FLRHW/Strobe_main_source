@@ -212,3 +212,34 @@ Reference bus means in chronological order, R1 [2328.991,2328.706,2328.493,2327.
 At 50k, 2.5 cycles yields repeatable bus deficit -1.7285 counts and current mean .683 counts (zero stimulus baseline .0015), consistent with incomplete settling and possible inter-channel coupling. 6.5 cycles greatly improves, 12.5 cycles bus delta -.37275, current mean rounds to zero. At 12.5 cycles, bus delta at 500/600/652.17k averages -.06875/+.099/+.07075 counts; no significant rate-dependent bus degradation resolved. Current mean at 50/100/250/400/500/600/652.17k = 0/0/.001/.0055/.012/.0295/.0525 counts; reproducible rate dependence, consistent with coupling/recovery but mechanism not isolated. Collector mean rounds to zero except 2.5-cycle test; rare peaks not proof of coupling. At 500k, extending bus/current/collector individually gives mean current .020/.005/.0165 vs .012 baseline. Current extension reduces average positive reading ~58%, but rare peaks persist (max 5), not proof of worst-case improvement.
 
 Provisional operating candidate 500 kSPS/ch, bus/current/collector acquisition 12.5/24.5/12.5 cycles. Nominal 87 ADC cycles/scan = 1.74 us at 50 MHz, 2 us period, 260 ns nominal slack; 600k cannot fit this mixed timing. Baseline all 12.5 at 600k remains alternate if future validation supports it. No final accuracy or protection claim; current gain/dynamic and collector nonzero settling untested, actual transient response and ADC/edge timing remain to validate. No additional energized static test required at present; next proposed E02 hardware timing with HV off/discharged, independent inhibition. No source/HMI/dev2/protocol changes.
+
+
+## 2026-12-16 — E01C both voltage channels stimulated at 60.5 V
+
+Owner clarified that the earlier nominal 60 V run had a disconnected collector line and was bus-only; zero collector reading in that run is not evidence of a fault. Corrected run: 60.5 V applied to both bus and collector, no current stimulus. GDB done=1, fatal=0, selfcheck=1, index=62; version symbol not found (layout/count match E01C v3; version symbol retention should be fixed in future diagnostic images). All 62 status=2, 2,555,392 retained scans, 7,666,176 conversions, 11705 max processing cycles every entry. No reported acquisition faults. Physical lamp-enable measurement not reported.
+
+All quantities below are ADC counts. Delta is test mean minus average of its immediately bracketing reference means in same round. SD columns average the two reported population SDs, not pooled SD. Current reference means all zero.
+
+| ID | Bus delta R1/R2 | Collector delta R1/R2 | Current mean R1/R2 | Bus SD avg | Collector SD avg | Current max R1/R2 |
+|---:|---|---|---|---:|---:|---|
+| 1 | -.2415/-.1820 | -.2500/-.3590 | .002/.002 | .5075 | .4465 | 1/1 |
+| 2 | .0575/-.1390 | .0465/-.1055 | 0/0 | .482 | .470 | 5/0 |
+| 3 | .0715/-.1260 | .0840/-.1040 | 0/0 | .483 | .4525 | 0/0 |
+| 4 | .0635/-.1305 | .2080/.0005 | 0/0 | .488 | .4695 | 0/0 |
+| 5 | .1030/-.1155 | .1595/-.0590 | 0/0 | .4895 | .4525 | 0/0 |
+| 6 | .0535/.1000 | -.0005/.0200 | 0/0 | .471 | .451 | 1/0 |
+| 7 | .1225/-.0430 | .1840/-.0390 | 0/0 | .479 | .465 | 0/0 |
+| 8 | -.0660/-.1375 | -.0390/-.0715 | 0/0 | .5015 | .442 | 0/0 |
+| 9 | .0670/.0560 | .1155/.0045 | 0/0 | .473 | .463 | 0/0 |
+| 10 | -.1045/.1630 | -.0030/.1315 | 0/0 | .486 | .470 | 1/1 |
+| 11 | .1470/.1630 | .2660/.2430 | 0/0 | .479 | .507 | 0/1 |
+| 12 | .1210/.1435 | .0890/.1870 | 0/0 | .478 | .4805 | 1/4 |
+| 13 | .0630/.1395 | .1365/-.0105 | 0/0 | .484 | .462 | 0/3 |
+| 14 | .0075/-.0085 | .0130/-.0160 | 0/0 | .504 | .4395 | 0/2 |
+| 15 | .0330/.0190 | -.0360/.0425 | 0/0 | .4915 | .4455 | 0/4 |
+
+32 references mean bus/current/collector 219.78903125/0/237.1274375; reference mean ranges 219.630–219.925 / 0 / 236.922–237.375. Reference SD ranges .465–.508 / 0 / .433–.500. Overall raw min 215/0/228, max 223/5/243. Reference collector/bus code ratio 1.07889 at this stimulus, may reflect different AFE gains/offsets; not a calibration result. Apparent bus scaling at 60.5 V ~.2753 V/count vs ~.259 at 603 V, investigate offset/gain separately; applied voltage uncertainty and actual analogue transfer function not established. No conversion factor changes.
+
+At 2.5 cycles both voltage channels have repeatable negative delta (avg -.21175 bus, -.3045 collector). At 12.5 cycles avg -.02725/-.010 at 50k. At 500/600/652.17k all 12.5 cycles, avg bus delta .02925/.155/.13225, collector .06425/.2545/.138; small rate-dependent positive differences at higher rates, not sufficient to isolate mechanism from reference variation. At 500k mixed 12.5/24.5/12.5 (ID14), both rounds show near-zero relative voltage deltas: bus .0075/-.0085, collector .013/-.016. Current means round to zero at all except 2.5-cycle test (.002 both rounds); rare positive peaks remain, zero clipping and milli-count rounding limit conclusions. At this stimulus no strong current coupling resolved. Earlier ~603 V bus-only test is more discriminating for current crosstalk.
+
+Retain provisional 500 kSPS/ch 12.5/24.5/12.5 acquisition cycles; 1.74 us nominal scan, 260 ns slack. This is supported by static measurements at both voltage channels, not proof of absolute accuracy, worst-case error or dynamic settling. Collector high-voltage gain/settling and nonzero current gain remain unvalidated. No more static acquisition sweep required before E02 (de-energized hardware timing); no source, HMI, dev2 or protocol changes.
