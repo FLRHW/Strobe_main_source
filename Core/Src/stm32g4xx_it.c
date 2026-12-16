@@ -216,6 +216,7 @@ void DMA1_Channel2_IRQHandler(void)
   * @brief This function handles DMA1 channel3 global interrupt.
   */
 extern void load_tx_irq(void);
+void load_rx_irq(void);
 void DMA1_Channel3_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Channel3_IRQn 0 */
@@ -232,7 +233,7 @@ void DMA1_Channel3_IRQHandler(void)
 void DMA1_Channel4_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Channel4_IRQn 0 */
-	uDMA1_Channel4_IRQHandler();
+	load_rx_irq();
   /* USER CODE END DMA1_Channel4_IRQn 0 */
   /* USER CODE BEGIN DMA1_Channel4_IRQn 1 */
 
