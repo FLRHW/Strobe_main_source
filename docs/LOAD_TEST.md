@@ -1,5 +1,33 @@
 # E04 — representative combined acquisition, pulse and UART workload (load branch)
 
+## E04 v1 bench acceptance — 2026-12-16
+
+Owner supplied two runs; the second, complete GDB attachment (Pasted text(4).txt), includes both load_test_results and load_work_results. Results below use that same run throughout. Version 1, done=1, fatal=0, index=5, all five status=2. First run's acquisition/timing data also all pass. Bench isolation and no stimulus inferred from the procedure, not separately confirmed; PA11 was commanded low, dummy PA8 only, UART pins analog. No actual receiver or external pulse-edge/aperture verification.
+
+| Profile | Scans | Block max cycles | Block max us / budget % | Slack us | Stats/mirror max cycles | Load max cycles | Comm max cycles | Interior samples/pulse min–max |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1008384 | 32876 | 219.17 / 42.81 | 292.83 | 17318 | 16812 | 47300 | 2–3 |
+| 1 | 1509632 | 67394 | 449.29 / 87.75 | 62.71 | 16482 | 51561 | 47654 | 1234–1235 |
+| 2 | 1509632 | 69712 | 464.75 / 90.77 | 47.25 | 16699 | 53877 | 47301 | 1234–1235 |
+| 3 | 1509888 | 70728 | 471.52 / 92.09 | 40.48 | 16673 | 54891 | 47726 | 1234–1235 |
+| 4 | 2411008 | 54866 | 365.77 / 71.44 | 146.23 | 16346 | 38859 | 47301 | 399997 |
+
+All measured rates 500000 scans/s, 7948544 scans (23845632 conversions). 2203/2203 pulses measured, 0 empty, 4406 commanded edges, zero reported ISR overruns, scan count errors, edge queue overflows/order errors, and all 38 selected windows complete, 0 lost. Peak edge queue length 2; min/maximum widths vs requested clock-equivalent targets: 1503–1525 vs 1500 ticks (10 us), 371260–371271 vs 371250 ticks (2475 us), 120000012–120000017 vs 120000000 (800000 us). Maximum absolute error vs requested width 25 ticks (0.1667 us), not vs corrected programmed ARR. Periods 750001–750015 ticks vs programmed 750008 at 200 Hz, 300000003–300000008 vs 300000008 at 0.5 Hz. Max ISR body 863 ticks (5.75 us). 2926/4406 edges clear phase and 1480 flagged ambiguous; conservative interior sample counts intentionally omit edge-adjacent conversions. All sums/peaks raw uncalibrated, near-zero data; no dynamic analogue validation or calibrated energy/power claim.
+
+| Profile | Baud | Requested scans/s | Wave generated / dropped | Retained scans/s* | Active TX bytes/s | Active line utilisation | Wave queue peak | RX frames | TX drain ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 115200 | 0 | 0 / 0 | 0 | 2644.59 | 22.96% | 0 | 24 | 0.001 |
+| 1 | 115200 | 500 | 1510 / 0 | 500.09 | 10631.73 | 92.29% | 1 | 35 | 29.551 |
+| 2 | 1000000 | 10000 | 30188 / 0 | 9997.83 | 85410.79 | 85.41% | 3 | 306 | 2.989 |
+| 3 | 1000000 | 20000 | 60386 / 25618 | 11512.66 | 97036.40 | 97.04% | 8 | 306 | 11.977 |
+| 4 | 1000000 | 10000 | 48216 / 0 | 9998.74 | 81293.48 | 81.29% | 2 | 488 | 3.424 |
+
+* Retained waveform samples (generated minus dropped) / acquisition elapsed time; includes tail frames drained after acquisition; active TX utilisation instead uses tx_bytes_active / acquisition elapsed time / (baud/10). No real receiver confirmation. Profile 3 dropped 1602 waveform frames / 25618 scans (42.42% of generated samples), as intended. For every profile offered=queued+dropped, sent=queued; zero legacy or pulse loss, all 1803 enabled pulse stream records drained (profile 0 pulse stream disabled). High queue peak 2 throughout. TX completion counts 44/260/2052/2338/3117 exactly equal sent totals. Zero TX errors, synthetic RX errors/gaps, schedule misses. All feasible profiles retained every waveform sample. Internal UART TX 8N1 only; synthetic RX parser, not electrical or RX DMA test. Point-decimated data lack antialias filtering.
+
+**Decision:** accept E04 v1 as scoped hardware feasibility, not production acceptance. 500 kscans/s with original pulse generation, per-pulse metrics and 10 kscans/s internal waveform TX at 1 Mbaud is demonstrated, but profile 2 consumed 90.77% of 512 us block deadline; worst overload 92.09%. Separately observed comm max 47726 cycles (318.17 us) is not additive as a measured coincident worst-case block time. Recommend E04B optimization before integration or E05: preserve validated timer and ADC configuration; target improved worst-case block deadline headroom without losing counts/windows/priority traffic. Investigate duplicate full-rate passes, edge classification by contiguous scan spans rather than per-scan checks, precomputed decimation selection, bounded packing/communications scheduling and safe 32-bit block accumulation widened at reduction (256*4095^2 fits uint32_t). Re-run identical profiles and verify arithmetic against reference; no optimization implemented yet. Future work includes actual UART/HMI/GUI throughput and link integrity, dynamic analog calibration and pulse measurement with real current, live updates and independently validated protective limits. No production source, protocol, or other branch changes; await owner authorization.
+
+---
+
 ## Scope / required bench conditions
 Standalone de-energized experiment; independently isolate/discharge/verify HV safe and retain independent inhibition. **PA11/LAMP_EN is commanded low throughout application execution and checked during the run.** Only PA8 status LED is pulsed from the original steady-state TIM2 ISR ordering (as in E03); no normal strobe application, HMI or supply control. Reset/programming pin state cannot be guaranteed. No stimulus or new wiring. USART1 TX peripheral and DMA operate internally, but PB6/PB7 remain GPIO analog (not UART AF); PA2/PA3 also remain analog and USART2 is not configured. Therefore no test packet reaches HMI or supply; this is not a physical link test. HMI may show stale/disconnected telemetry. No HMI firmware or production protocol change.
 
