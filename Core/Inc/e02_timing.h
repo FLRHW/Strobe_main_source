@@ -30,4 +30,15 @@ static inline uint32_t e02_unwrap(uint16_t cap, uint32_t coarse)
     uint32_t residue=(uint16_t)(cap-(uint16_t)coarse);
     return residue<32768u ? coarse+residue : coarse-(65536u-residue);
 }
+/* Difference between two upper-bracket GPIO observation timestamps may
+ * differ from the physical interval by at most the larger sampling gap.
+ * Eight extra ticks account for pad/input read synchronisation margin. */
+static inline uint32_t e02_poll_bound(uint32_t gap_a, uint32_t gap_b)
+{
+    return (gap_a>gap_b ? gap_a : gap_b)+8u;
+}
+static inline int e02_within(uint32_t measured, uint32_t predicted, uint32_t bound)
+{
+    return measured>=predicted ? measured-predicted<=bound : predicted-measured<=bound;
+}
 #endif
