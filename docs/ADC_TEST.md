@@ -109,3 +109,42 @@ Version-2 result array has all 16 entries terminal: 15 pass, one expected refere
 | 15 | 652173 | 4 | 2 | 652173 | 7219 | 58932 | 2,4,6 | 5496,9,117 | 262144 |
 
 All profiles 12.5 acquisition cycles, all min codes 0; all successful profiles 4096 blocks/1048576 scans; profile 6 zero accepted blocks/scans. No reported ADC OVR or DMA TE. At 500 kSPS, reference O2 3.21x faster than reference O0; unrolled O2 8.39x faster than reference O0 (7684 cycles/256 scans). At 600 kSPS unrolled full stats 7704/64000 = 12.04% of block budget, bus/4 7218/64000 = 11.28%; bus/4 saves only 486 cycles (~6.3% of kernel or 0.76 percentage points of block budget). At 652.17 kSPS full stats 7712/58880 = 13.10%. Provisional 50% processing target exceeded for tested near-zero inputs; not total CPU utilization, not worst-case dynamic input or integrated firmware load. Polling consumes remaining time in this experiment; interrupt/block-driven processing to be validated. No need to discard bus samples for this statistics kernel; retention/telemetry decimation remains useful, and critical samples/peaks must be preserved. Nominal 50 MHz ADC, 12.5 sample + 12.5 conversion cycles x3 = 1.5 us scan, theoretical 666.7 kSPS before overhead; 652.17 kSPS has only ~33 ns nominal margin. Recommend 500–600 kSPS candidate pending E01C safe nonzero/differing input settling and dynamic timing validation; do not select final rate yet. E01C fixture/access and modified analogue component values to be established before testing. No HV-on testing or source/protocol changes authorized by results.
+
+
+## 2026-12-16 — E01C analogue settling experiment (version 3)
+
+Owner reports analogue test points inconvenient; bus and collector can be stimulated together, current channel remains near zero without separate high-current stimulus. Available supply approximately 400–800 V with less stable extremes. Owner requested firmware only, lamp enable held low, hardware protections handled independently by owner. This is a standalone measurement image, not a protective controller; no operational application, UART protocol or lamp pulses. PA11 latch reset low and configured push-pull output in main USER CODE Init before clock configuration, repeated in generated GPIO init and experiment, no alternate function. TIM2 only TRGO, TIM2/TIM6 application IRQs disabled, no strobe_main. Pin state during reset/boot before main or hardware faults cannot be guaranteed by firmware. Verify output on de-energized bench before use; independent inhibition required.
+
+Source commit 2aa9ba6a77d2920e108cef724ee7f8abd2766964. Standard Debug, no compiler setting changes. Current version supersedes E01A/B procedure; their results retained above. All rates per channel, channels in bus/current/collector order. Sampling cycles are represented x2 in GDB.
+
+| Test ID | Hz | Acquisition cycles (bus/current/collector) |
+|---:|---:|---|
+| 0 | 50000 | 247.5/247.5/247.5 (reference) |
+| 1 | 50000 | 2.5/2.5/2.5 |
+| 2 | 50000 | 6.5/6.5/6.5 |
+| 3 | 50000 | 12.5/12.5/12.5 |
+| 4 | 50000 | 24.5/24.5/24.5 |
+| 5 | 50000 | 47.5/47.5/47.5 |
+| 6 | 50000 | 92.5/92.5/92.5 |
+| 7 | 100000 | 12.5/12.5/12.5 |
+| 8 | 250000 | 12.5/12.5/12.5 |
+| 9 | 400000 | 12.5/12.5/12.5 |
+| 10 | 500000 | 12.5/12.5/12.5 |
+| 11 | 600000 | 12.5/12.5/12.5 |
+| 12 | 652173 | 12.5/12.5/12.5 |
+| 13 | 500000 | 24.5/12.5/12.5 |
+| 14 | 500000 | 12.5/24.5/12.5 |
+| 15 | 500000 | 12.5/12.5/24.5 |
+
+Two rounds, 31 entries each: ref, test, ref, test, ..., ref. Round 1 IDs 1–15 ascending, round 2 descending. 62 total entries, 32 references and 30 experimental entries. Discard >=20 ms after each restart, then retain >=250 ms rounded up to full 256-scan halves. Nominal total ~17 s. Wait 30 s before suspending; no live polling or breakpoints. At fixed stimulus, compare each test against mean of bracketing references; report reference drift and repeatability, not absolute calibration. Long acquisition is a comparison reference, not proven truth. Ripple and rapid drift can confound results. No downsampling. Unrolled O2 kernel adds per-block uint32 sums/square sums (full-scale square sum 4292870400 < UINT32_MAX), widens squares to uint64 per profile. Mean and population SD calculated after stopping ADC, in milli ADC codes (0.001 code reporting resolution, not accuracy). Deterministic startup selfcheck uses full-scale constant, alternating 0/4095, constant 1234, both halves; verifies extrema, sums, squared sums, SD. Existing status/fatal meanings unchanged. Failed profiles retain timing/count metadata but zero statistics. High-rate extra arithmetic may fail deadline, informative.
+
+GDB after run:
+```
+p adc_test_version
+p adc_test_done
+p adc_test_fatal
+p adc_test_selfcheck
+p adc_test_index
+p adc_test_results
+```
+Expected 3,1,0,1,62. If result array truncated, set print elements 0 then print again. Output includes status, round, test_id, rate_hz, sample_cycles_x2[3], scans, measured_hz, max_process_cycles, min/max/mean_milli/sd_milli[3]. Start with de-energized baseline; subsequent fixed nonzero stimulus runs only under owner's independently verified bench protections. Record actual stimulus and conditions for each result set. No current gain/dynamic accuracy claim from near-zero current. No dev2, HMI or protocol changes.
