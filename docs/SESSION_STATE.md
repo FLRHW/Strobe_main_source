@@ -1,5 +1,11 @@
 # Session state — Strobe main firmware
 
+## 2026-12-16 — E01B hardware throughput milestone
+
+Owner supplied all 16 E01B result entries; 15 pass, reference O0 at 600 kSPS expected status 5. Full-rate unrolled O2 passed 500/600/625/652.17 kSPS/channel, 1048576 scans each; 600 kSPS 7704 cycles/64000 block budget (12.04%), 652.17 kSPS 7712/58880 (13.10%). Bus/4 saves only ~6% kernel time; retain full-rate bus processing provisionally, decimate retention/telemetry as appropriate. Full results in docs/ADC_TEST.md. Near-zero inputs, no independent timing reference, no operational load; scalar GDB outputs omitted, selfcheck gate implicitly passed. E01B test conditions assumed as instructed, E01A explicitly confirmed. Candidate 500–600 kSPS pending analogue settling and timing tests, 652 kSPS near nominal ADC ceiling. E01C safe low-voltage stimulus/fixture next, no HV-on test. No source changes, dev2/HMI/protocol unchanged.
+
+---
+
 E01B CI verification: exact source commit 20a9bf088834181defaf37a2dd26ef6817cd0f48 passed native regressions and pinned ARM compile/link, zero warnings, FLASH 17320/65536 B, static SRAM 7448/32768 B. Run https://github.com/FLRHW/Strobe_main_source/actions/runs/49864213946. Subsequent changes documentation only. Hardware results and runtime selfcheck pending; ready for isolated bench procedure, not operational/HV-on testing.
 
 ## 2026-12-16 — E01A bench results and E01B implementation
