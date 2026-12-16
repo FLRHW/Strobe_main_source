@@ -24,12 +24,15 @@ static EdgeEvent edge_queue[E04_EDGE_CAP];
 static uint32_t edge_head,edge_tail, pulse_active,next_wave,wave_step;
 static uint16_t mirror[SYNC_MIRROR][3];
 static E04Pulse pulse;
+static uint32_t pulse_first_scan;
+static uint64_t pulse_product_start;
+static void capture_on_edge(EdgeEvent e){(void)e;}
 static struct {uint32_t edge_order_bad; uint64_t sum_current,sum_raw_product;} work;
 
 typedef struct {
-    uint32_t kind,seq,v0,v1,v2;
+    uint32_t kind,seq,v0,v1,v2,first_scan;
     E04Pulse p;
-    uint64_t current,product;
+    uint64_t current,product,pulse_product;
 } Log;
 static Log logbuf[1024],expected[1024];
 static uint32_t logn;
@@ -40,7 +43,7 @@ static void wave_add(uint32_t seq,const uint16_t *v){
 }
 static void pulse_finish(void){
     assert(logn<1024u);
-    logbuf[logn++]=(Log){.kind=2,.p=pulse,.current=work.sum_current,.product=work.sum_raw_product};
+    logbuf[logn++]=(Log){.kind=2,.p=pulse,.first_scan=pulse_first_scan,.pulse_product=work.sum_raw_product-pulse_product_start,.current=work.sum_current,.product=work.sum_raw_product};
 }
 ''' + body + r'''
 static void reference(uint32_t base){
@@ -51,6 +54,7 @@ static void reference(uint32_t base){
             if(e.boundary<i)++work.edge_order_bad;
             if(e.rising){
                 if(pulse_active)++work.edge_order_bad;
+                pulse_first_scan=e.boundary;pulse_product_start=work.sum_raw_product;
                 pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
             }else{
                 if(!pulse_active)++work.edge_order_bad;else pulse_finish();
@@ -109,7 +113,7 @@ int main(void){
                 assert(a->kind==b->kind&&a->seq==b->seq&&a->v0==b->v0&&a->v1==b->v1&&a->v2==b->v2);
                 assert(a->p.n==b->p.n&&a->p.ipeak==b->p.ipeak&&a->p.bus_first==b->p.bus_first);
                 assert(a->p.bus_last==b->p.bus_last&&a->p.bus_min==b->p.bus_min&&a->p.col_peak==b->p.col_peak);
-                assert(a->current==b->current&&a->product==b->product);
+                assert(a->current==b->current&&a->product==b->product&&a->first_scan==b->first_scan&&a->pulse_product==b->pulse_product);
             }
         }
     }
