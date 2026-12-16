@@ -1,18 +1,26 @@
-/* E03: isolated legacy TIM2 ISR / continuous ADC synchronization test.
+/* E04: isolated legacy TIM2 / ADC / UART DMA load experiment.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
+#include "e04_load.h"
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
+#include "strobe_wire.h"
+#pragma GCC pop_options
 
 void SystemClock_Config(void);
 static void MX_ADC2_Init(void);
 void sync_tim2_irq(void);
 enum {S_PENDING=0,S_RUNNING=1,S_PASS=2,S_PLAN=3,S_INIT=4,S_ADC_OVR=5,
       S_DMA=6,S_LATE=7,S_TIMEOUT=8,S_COUNT=9,S_EDGE=10,S_WINDOW=11,
-      S_PIN=12,S_RATE=13};
-typedef struct {uint32_t chz,us,pulses;} Profile;
+      S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16};
+typedef struct {uint32_t chz,us,pulses,baud,wave_hz,rx_hz,pulse_stream,expect_drop;} Profile;
 static const Profile profiles[]={
-    {100u,1000u,3u},{20000u,10u,64u},{20000u,2475u,64u},
-    {3560u,333u,32u},{500u,65537u,5u},{5u,800000u,2u}
+    {20000u,10u,400u,115200u,0u,10u,0u,0u},
+    {20000u,2475u,600u,115200u,500u,10u,1u,0u},
+    {20000u,2475u,600u,1000000u,10000u,100u,1u,0u},
+    {20000u,2475u,600u,1000000u,20000u,100u,1u,1u},
+    {50u,800000u,3u,1000000u,10000u,100u,1u,0u}
 };
 #define NPROFILES (sizeof profiles/sizeof profiles[0])
 #define NWIN 8u
@@ -36,10 +44,40 @@ typedef struct {
     uint64_t sum[3],sumsq[3];
     EdgeStats edges;
 } Result;
+typedef struct {
+    uint32_t baud,wave_hz,rx_hz,pulse_stream,expect_drop,elapsed_ticks;
+    uint32_t pulses_measured,pulses_empty,pulse_samples_min,pulse_samples_max,pulse_samples_total;
+    uint32_t edge_queue_peak,edge_queue_overflow,edge_order_bad;
+    uint32_t wave_samples,pulse_records,wave_samples_drop;
+    uint32_t offered[3],queued[3],dropped[3],sent[3],tx_bytes,tx_bytes_active;
+    uint32_t high_peak,wave_peak,tx_irq_count,tx_errors,drain_ticks;
+    uint32_t rx_frames,rx_errors,rx_gaps,schedule_missed,max_comm_cycles;
+    uint32_t max_load_cycles,phase_ambiguous;
+    uint64_t sum_current,sum_raw_product;
+    uint32_t last_pulse_samples,last_ipeak,last_bus_first,last_bus_last,last_bus_min,last_col_peak;
+} WorkStats;
+typedef struct {uint32_t boundary,rising;} EdgeEvent;
+typedef struct {uint8_t len,kind,n,data[SW_MAX_WIRE];} TxFrame;
+typedef struct {uint32_t head,tail;TxFrame q[E04_QCAP];} TxQueue;
+typedef struct {uint32_t n,ipeak,bus_first,bus_last,bus_min,col_peak;} Pulse;
+static WorkStats work;
+static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
+static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
+static TxQueue tx_high,tx_wave;
+static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYLOAD];
+static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
+static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
+static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_rx,next_rx_diag,work_start;
+static SWParser rx_parser;
+static SWPeer rx_peer;
+static Pulse pulse;
+static uint32_t pulse_active;
+void load_tx_irq(void);
 typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
-volatile uint32_t sync_version,sync_done,sync_fatal,sync_index;
-volatile Result sync_results[NPROFILES*2u];
-volatile Window sync_windows[NPROFILES][NWIN];
+volatile uint32_t load_test_version,load_test_done,load_test_fatal,load_test_index;
+volatile Result load_test_results[NPROFILES];
+volatile WorkStats load_work_results[NPROFILES];
+volatile Window load_test_windows[NPROFILES][NWIN];
 static volatile uint16_t dma[SYNC_WORDS];
 static uint16_t mirror[SYNC_MIRROR][3];
 static volatile uint32_t frontier,active_adc,active_profile,window_count;
@@ -74,8 +112,13 @@ void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
         uint32_t f=frontier;
         uint32_t n=sync_extend(f,count);
         if(n-f>SYNC_RING+1u || n<3u) {++edge.scan_count_bad;return;}
+        uint32_t h=edge_head;
+        if(h-edge_tail>=E04_EDGE_CAP){++edge_overflow;return;}
+        edge_queue[h&(E04_EDGE_CAP-1u)]=(EdgeEvent){e04_edge_boundary(n,rising),rising};
+        __DMB();edge_head=h+1u;
+        if(h+1u-edge_tail>edge_peak)edge_peak=h+1u-edge_tail;
         if(window_count<NWIN) {
-            volatile Window *w=&sync_windows[active_profile][window_count];
+            volatile Window *w=&load_test_windows[active_profile][window_count];
             w->rising=rising;w->ordinal=edge.rises+edge.falls;
             w->t_lo=tlo;w->t_hi=thi;w->phase_lo=plo;w->phase_hi=phi;w->phase_check=check;
             w->trigger_count=n;w->base_scan=n-3u;w->phase_clear=clear;
@@ -114,6 +157,235 @@ void sync_tim2_irq(void)
     }
     uint32_t cycles=DWT->CYCCNT-start;
     if(cycles>edge.max_isr_cycles)edge.max_isr_cycles=cycles;
+}
+
+/* Experiment-only UART DMA: GPIO PB6/PB7 remain analog, USART2 untouched.
+ * 126-byte envelopes exercise the frozen COBS/CRC implementation; custom
+ * contents are never routed to the physical link or interpreted as control. */
+static int uart_start(uint32_t baud)
+{
+    LL_APB2_GRP1_ForceReset(LL_APB2_GRP1_PERIPH_USART1);
+    LL_APB2_GRP1_ReleaseReset(LL_APB2_GRP1_PERIPH_USART1);
+    LL_RCC_SetUSARTClockSource(LL_RCC_USART1_CLKSOURCE_PCLK2);
+    LL_USART_InitTypeDef u={0};
+    u.PrescalerValue=LL_USART_PRESCALER_DIV1;u.BaudRate=baud;
+    u.DataWidth=LL_USART_DATAWIDTH_8B;u.StopBits=LL_USART_STOPBITS_1;
+    u.Parity=LL_USART_PARITY_NONE;u.TransferDirection=LL_USART_DIRECTION_TX;
+    u.HardwareFlowControl=LL_USART_HWCONTROL_NONE;u.OverSampling=LL_USART_OVERSAMPLING_16;
+    if(LL_USART_Init(USART1,&u)!=SUCCESS)return 0;
+    LL_USART_DisableFIFO(USART1);LL_USART_ConfigAsyncMode(USART1);
+    LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
+    LL_DMA_SetPeriphRequest(DMA1,LL_DMA_CHANNEL_3,LL_DMAMUX_REQ_USART1_TX);
+    LL_DMA_SetDataTransferDirection(DMA1,LL_DMA_CHANNEL_3,LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
+    LL_DMA_SetChannelPriorityLevel(DMA1,LL_DMA_CHANNEL_3,LL_DMA_PRIORITY_LOW);
+    LL_DMA_SetMode(DMA1,LL_DMA_CHANNEL_3,LL_DMA_MODE_NORMAL);
+    LL_DMA_SetPeriphIncMode(DMA1,LL_DMA_CHANNEL_3,LL_DMA_PERIPH_NOINCREMENT);
+    LL_DMA_SetMemoryIncMode(DMA1,LL_DMA_CHANNEL_3,LL_DMA_MEMORY_INCREMENT);
+    LL_DMA_SetPeriphSize(DMA1,LL_DMA_CHANNEL_3,LL_DMA_PDATAALIGN_BYTE);
+    LL_DMA_SetMemorySize(DMA1,LL_DMA_CHANNEL_3,LL_DMA_MDATAALIGN_BYTE);
+    LL_DMA_ClearFlag_GI3(DMA1);
+    LL_DMA_EnableIT_TC(DMA1,LL_DMA_CHANNEL_3);
+    LL_DMA_EnableIT_TE(DMA1,LL_DMA_CHANNEL_3);
+    NVIC_ClearPendingIRQ(DMA1_Channel3_IRQn);
+    NVIC_EnableIRQ(DMA1_Channel3_IRQn);
+    LL_USART_EnableDMAReq_TX(USART1);LL_USART_Enable(USART1);
+    uint32_t t=DWT->CYCCNT;
+    while(!LL_USART_IsActiveFlag_TEACK(USART1))
+        if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS)return 0;
+    return 1;
+}
+void load_tx_irq(void)
+{
+    if(LL_DMA_IsActiveFlag_TE3(DMA1))++tx_irq_errors;
+    if(LL_DMA_IsActiveFlag_TC3(DMA1)){++tx_irq_count;tx_dma_done=1;}
+    LL_DMA_ClearFlag_GI3(DMA1);
+}
+static void uart_stop(void)
+{
+    NVIC_DisableIRQ(DMA1_Channel3_IRQn);
+    LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
+    LL_DMA_ClearFlag_GI3(DMA1);
+    LL_USART_DisableDMAReq_TX(USART1);LL_USART_Disable(USART1);
+    NVIC_ClearPendingIRQ(DMA1_Channel3_IRQn);
+}
+static __attribute__((optimize("O2"))) void tx_service(void)
+{
+    if(transmitting) {
+        if(!tx_dma_done || !LL_USART_IsActiveFlag_TC(USART1))return;
+        LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
+        ++work.sent[tx_kind];work.tx_bytes+=tx_len;transmitting=0;
+    }
+    TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:&tx_wave;
+    if(q->head==q->tail)return;
+    TxFrame *f=&q->q[q->tail&(E04_QCAP-1u)];
+    tx_kind=f->kind;tx_len=f->len;
+    memcpy(tx_buffer,f->data,tx_len);++q->tail;
+    tx_dma_done=0;LL_DMA_ClearFlag_GI3(DMA1);LL_USART_ClearFlag_TC(USART1);
+    LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)tx_buffer,
+        (uint32_t)&USART1->TDR,LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
+    LL_DMA_SetDataLength(DMA1,LL_DMA_CHANNEL_3,tx_len);
+    transmitting=1;LL_DMA_EnableChannel(DMA1,LL_DMA_CHANNEL_3);
+}
+static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t type,const uint8_t *p,uint32_t n,uint32_t now)
+{
+    ++work.offered[kind];
+    TxQueue *q=kind==2u?&tx_wave:&tx_high;
+    uint32_t used=q->head-q->tail;
+    if(used>=E04_QCAP) {
+        ++work.dropped[kind];if(kind==2u)work.wave_samples_drop+=n;
+        return;
+    }
+    TxFrame *f=&q->q[q->head&(E04_QCAP-1u)];
+    f->kind=(uint8_t)kind;f->n=(uint8_t)n;
+    f->len=sw_encode(type,(uint16_t)tx_seq++,(now-work_start)/150000u,0xE0400001u,p,f->data);
+    if(!f->len){++tx_irq_errors;return;}
+    ++q->head;++work.queued[kind];
+    if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
+    else if(used+1u>work.high_peak)work.high_peak=used+1u;
+}
+static void wave_flush(uint32_t now)
+{
+    if(!wave_n)return;
+    wave_p[1]=(uint8_t)wave_n;
+    offer(2u,SW_TELEMETRY,wave_p,wave_n,now);wave_n=0;
+}
+static void pulse_flush(uint32_t now)
+{
+    if(!pulse_n)return;
+    pulse_p[1]=(uint8_t)pulse_n;
+    offer(1u,SW_TELEMETRY,pulse_p,pulse_n,now);pulse_n=0;
+}
+static __attribute__((optimize("O2"))) void wave_add(uint32_t seq,const uint16_t *v)
+{
+    if(!wave_n){
+        memset(wave_p,0,sizeof wave_p);wave_p[0]=0xE4;
+        sw_put32(wave_p+2,seq);sw_put16(wave_p+6,(uint16_t)wave_step);
+    }
+    for(unsigned c=0;c<3u;++c)sw_put16(wave_p+8u+6u*wave_n+2u*c,v[c]);
+    ++wave_n;++work.wave_samples;
+    if(wave_n==E04_WAVE_SAMPLES)wave_flush(DWT->CYCCNT);
+}
+static __attribute__((optimize("O2"))) void pulse_finish(void)
+{
+    ++work.pulses_measured;
+    uint32_t n=pulse.n;
+    if(!n)++work.pulses_empty;
+    if(n<work.pulse_samples_min)work.pulse_samples_min=n;
+    if(n>work.pulse_samples_max)work.pulse_samples_max=n;
+    work.pulse_samples_total+=n;
+    work.last_pulse_samples=n;work.last_ipeak=pulse.ipeak;
+    work.last_bus_first=pulse.bus_first;work.last_bus_last=pulse.bus_last;
+    work.last_bus_min=n?pulse.bus_min:0;work.last_col_peak=pulse.col_peak;
+    if(!work.pulse_stream)return;
+    if(!pulse_n){memset(pulse_p,0,sizeof pulse_p);pulse_p[0]=0xE5;}
+    uint8_t *p=pulse_p+8u+16u*pulse_n;
+    sw_put16(p,(uint16_t)work.pulses_measured);sw_put32(p+2,n);
+    sw_put16(p+6,(uint16_t)pulse.ipeak);sw_put16(p+8,(uint16_t)pulse.bus_first);
+    sw_put16(p+10,(uint16_t)pulse.bus_last);sw_put16(p+12,(uint16_t)(n?pulse.bus_min:0));
+    sw_put16(p+14,(uint16_t)pulse.col_peak);
+    ++pulse_n;++work.pulse_records;
+    if(pulse_n==E04_PULSE_RECORDS)pulse_flush(DWT->CYCCNT);
+}
+/* Classify one already copied half, deliberately one half behind frontier,
+ * so edge metadata is published before any candidate scan is consumed. */
+static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
+{
+    for(uint32_t i=base;i<base+SYNC_HALF;++i) {
+        while(edge_tail!=edge_head) {
+            __DMB();
+            EdgeEvent e=edge_queue[edge_tail&(E04_EDGE_CAP-1u)];
+            if(e.boundary>i)break;
+            if(e.boundary<i)++work.edge_order_bad;
+            if(e.rising) {
+                if(pulse_active)++work.edge_order_bad;
+                pulse=(Pulse){.bus_min=4095u};pulse_active=1;
+            } else {
+                if(!pulse_active)++work.edge_order_bad;
+                else pulse_finish();
+                pulse_active=0;
+            }
+            ++edge_tail;
+        }
+        const uint16_t *v=mirror[i&(SYNC_MIRROR-1u)];
+        if(pulse_active) {
+            uint32_t vb=v[0],ic=v[1],vc=v[2];
+            if(!pulse.n)pulse.bus_first=vb;
+            pulse.bus_last=vb;if(vb<pulse.bus_min)pulse.bus_min=vb;
+            if(ic>pulse.ipeak)pulse.ipeak=ic;
+            if(vc>pulse.col_peak)pulse.col_peak=vc;
+            ++pulse.n;work.sum_current+=ic;work.sum_raw_product+=(uint64_t)ic*vc;
+        }
+        if(wave_step && i==next_wave){wave_add(i,v);next_wave+=wave_step;}
+    }
+}
+/* Software-fed input exercises the actual wire parser and peer checking;
+ * it does not invoke settings handling, nor measure physical UART RX. */
+static __attribute__((optimize("O2"))) void rx_once(uint8_t type,uint32_t now)
+{
+    uint8_t p[SW_MAX_PAYLOAD]={0},b[SW_MAX_WIRE];SWFrame f;
+    uint32_t ms=(now-work_start)/150000u;
+    if(type==SW_SETTINGS){
+        sw_put32(p,1u);sw_put32(p+8,20u);sw_put16(p+12,100u);
+        sw_put16(p+14,600u);sw_put16(p+16,400u);
+    }
+    uint8_t n=sw_encode(type,(uint16_t)rx_seq++,ms,0xE0400002u,p,b);
+    uint8_t st=SW_NONE;
+    for(uint32_t j=0;j<n;++j) {
+        uint8_t v=sw_byte(&rx_parser,b[j],(uint16_t)ms,&f);
+        if(v!=SW_NONE)st=v;
+    }
+    bool changed;
+    if(st!=SW_OK||f.type!=type||
+       !sw_peer_accept(&rx_peer,&f,&work.rx_gaps,&changed)||
+       (type==SW_SETTINGS&&!sw_settings_valid(f.p)))++work.rx_errors;
+    else ++work.rx_frames;
+}
+static int due(uint32_t now,uint32_t *next,uint32_t delta)
+{
+    if((int32_t)(now-*next)<0)return 0;
+    *next+=delta;
+    if((int32_t)(now-*next)>=0){++work.schedule_missed;*next=now+delta;}
+    return 1;
+}
+static __attribute__((optimize("O2"))) void comm_service(void)
+{
+    uint32_t t=DWT->CYCCNT,now=t;
+    tx_service();
+    if((int32_t)(now-next_tele)>=0 || (int32_t)(now-next_diag)>=0) {
+        uint8_t p[SW_MAX_PAYLOAD]={0};
+        /* All validity bits clear, synthetic transport-only snapshots. */
+        if(due(now,&next_tele,SYNC_CLOCK/20u))offer(0u,SW_TELEMETRY,p,0,now);
+        if(due(now,&next_diag,SYNC_CLOCK))offer(0u,SW_DIAG,p,0,now);
+    }
+    if(due(now,&next_rx,SYNC_CLOCK/work.rx_hz))rx_once(SW_SETTINGS,now);
+    if(due(now,&next_rx_diag,SYNC_CLOCK))rx_once(SW_DIAG,now);
+    tx_service();
+    uint32_t dt=DWT->CYCCNT-t;
+    if(dt>work.max_comm_cycles)work.max_comm_cycles=dt;
+}
+static void work_reset(const Profile *p)
+{
+    memset(&work,0,sizeof work);work.baud=p->baud;work.wave_hz=p->wave_hz;
+    work.rx_hz=p->rx_hz;work.pulse_stream=p->pulse_stream;work.expect_drop=p->expect_drop;
+    work.pulse_samples_min=UINT32_MAX;
+    edge_head=edge_tail=edge_peak=edge_overflow=0;
+    tx_high.head=tx_high.tail=tx_wave.head=tx_wave.tail=0;
+    wave_n=pulse_n=next_wave=transmitting=tx_kind=tx_len=0;
+    tx_seq=rx_seq=tx_dma_done=tx_irq_errors=tx_irq_count=pulse_active=0;
+    wave_step=e04_wave_step(p->wave_hz);
+    rx_parser=(SWParser){0};rx_peer=(SWPeer){0};
+}
+static int work_drain(void)
+{
+    uint32_t t=DWT->CYCCNT;
+    work.elapsed_ticks=t-work_start;work.tx_bytes_active=work.tx_bytes;
+    wave_flush(t);pulse_flush(t);
+    while(transmitting||tx_high.head!=tx_high.tail||tx_wave.head!=tx_wave.tail) {
+        tx_service();
+        if(tx_irq_errors||(uint32_t)(DWT->CYCCNT-t)>SYNC_CLOCK/2u)return 0;
+    }
+    work.drain_ticks=DWT->CYCCNT-t;
+    return 1;
 }
 
 static int adc_stop(void)
@@ -222,7 +494,7 @@ static void fill_windows(Result *r)
 {
     uint32_t n=window_count,f=frontier;
     for(uint32_t i=0;i<n;++i) {
-        volatile Window *w=&sync_windows[active_profile][i];
+        volatile Window *w=&load_test_windows[active_profile][i];
         if(w->complete)continue;
         if(w->base_scan+SYNC_WINDOW>f)continue;
         if(f-w->base_scan>SYNC_MIRROR) {
@@ -250,6 +522,10 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last,uint32_t *first)
     uint32_t elapsed=DWT->CYCCNT-start;
     if(elapsed>r->max_process_cycles)r->max_process_cycles=elapsed;
     __DMB();frontier+=SYNC_HALF;
+    uint32_t load_start=DWT->CYCCNT;
+    if(frontier>=2u*SYNC_HALF)work_block(frontier-2u*SYNC_HALF);
+    uint32_t load_dt=DWT->CYCCNT-load_start;
+    if(load_dt>work.max_load_cycles)work.max_load_cycles=load_dt;
     fill_windows(r);
     elapsed=DWT->CYCCNT-start;
     if(elapsed>r->max_block_cycles)r->max_block_cycles=elapsed;
@@ -259,9 +535,9 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last,uint32_t *first)
     return S_RUNNING;
 }
 static int near(uint32_t x,uint32_t y){return x>=y?x-y<=300u:y-x<=300u;}
-static Result run(uint32_t id,uint32_t loaded)
+static Result run(uint32_t id)
 {
-    Profile pr=profiles[id];
+    Profile pr=profiles[id];uint32_t loaded=1u;
     Result r={.status=S_RUNNING,.adc_on=loaded,.chz=pr.chz,.us=pr.us,.pulses=pr.pulses};
     Stats a={.min={4095u,4095u,4095u}};
     SyncPlan p;
@@ -270,8 +546,12 @@ static Result run(uint32_t id,uint32_t loaded)
     frontier=0;active_profile=id;active_adc=loaded;window_count=0;outen=0;finished=0;
     edge=(EdgeStats){.period_min=UINT32_MAX,.width_min=UINT32_MAX};
     high_arr=p.high;low_arr=p.low;target_pulses=pr.pulses;
+    work_reset(&pr);
     timer_config(&p);
+    if(!uart_start(pr.baud)){r.status=S_UART;goto end;}
     if(loaded&&!adc_arm()){r.status=S_INIT;goto end;}
+    work_start=DWT->CYCCNT;
+    next_tele=next_diag=next_rx=next_rx_diag=work_start;
     TIM3->CR1=TIM_CR1_CEN;
     uint32_t last=DWT->CYCCNT,first=0,start=last,started=0,tail=0;
     uint32_t timeout=(uint32_t)((uint64_t)p.period*(pr.pulses-1u)+p.width+SYNC_CLOCK);
@@ -279,6 +559,12 @@ static Result run(uint32_t id,uint32_t loaded)
         if(GPIOA->IDR&LAMP_EN_Pin){r.status=S_PIN;break;}
         if(loaded)r.status=block(&r,&a,&last,&first);
         if(r.status!=S_RUNNING)break;
+        comm_service();
+        if(tx_irq_errors){r.status=S_UART;break;}
+        if(work.rx_errors||work.rx_gaps){r.status=S_RX;break;}
+        if(edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]){
+            r.status=S_WORK;break;
+        }
         if(!started && (loaded?frontier>=10240u:(uint32_t)(DWT->CYCCNT-start)>=SYNC_CLOCK/50u)) {
             start=DWT->CYCCNT;started=1;pulse_start();
         }
@@ -286,7 +572,7 @@ static Result run(uint32_t id,uint32_t loaded)
         if(started && (uint32_t)(DWT->CYCCNT-start)>timeout){r.status=S_TIMEOUT;break;}
         if(finished) {
             if(!loaded){r.status=S_PASS;break;}
-            if(!tail)tail=frontier+2u*SYNC_HALF;
+            if(!tail)tail=frontier+3u*SYNC_HALF;
             if(frontier>=tail){r.status=S_PASS;break;}
         }
     }
@@ -297,6 +583,11 @@ static Result run(uint32_t id,uint32_t loaded)
 end:
     stop_timers();
     if(loaded && !adc_stop())r.status=S_INIT;
+    if(r.status==S_PASS&&!work_drain())r.status=S_UART;
+    uart_stop();
+    work.edge_queue_peak=edge_peak;work.edge_queue_overflow=edge_overflow;
+    work.tx_irq_count=tx_irq_count;work.tx_errors=tx_irq_errors;
+    work.phase_ambiguous=edge.phase_ambiguous;
     r.scans=frontier;r.window_count=window_count;r.edges=edge;
     for(unsigned c=0;c<3u;++c){r.min[c]=a.min[c];r.max[c]=a.max[c];r.sum[c]=a.sum[c];r.sumsq[c]=a.sumsq[c];}
     if(r.status==S_PASS) {
@@ -307,6 +598,19 @@ end:
                   r.windows_complete!=r.window_count||r.windows_lost))r.status=S_WINDOW;
         else if(loaded&&(r.measured_hz<SYNC_RATE-5000u||r.measured_hz>SYNC_RATE+5000u))r.status=S_RATE;
     }
+    if(r.status==S_PASS){
+        uint32_t expected_wave=wave_step?((frontier-SYNC_HALF-1u)/wave_step+1u):0u;
+        if(work.pulses_measured!=pr.pulses||work.pulses_empty||pulse_active||
+           edge_head!=edge_tail||work.edge_queue_overflow||work.edge_order_bad||
+           work.wave_samples!=expected_wave||work.pulse_records!=(pr.pulse_stream?pr.pulses:0u)||
+           work.dropped[0]||work.dropped[1]||
+           ((work.dropped[2]!=0u)!=pr.expect_drop)||work.schedule_missed)r.status=S_WORK;
+        for(unsigned k=0;k<3u;++k)
+            if(work.offered[k]!=work.queued[k]+work.dropped[k]||work.sent[k]!=work.queued[k])r.status=S_UART;
+        if(work.tx_errors||work.tx_irq_count!=work.sent[0]+work.sent[1]+work.sent[2])r.status=S_UART;
+        if(!work.rx_frames||work.rx_errors||work.rx_gaps)r.status=S_RX;
+    }
+    load_work_results[id]=work;
     return r;
 }
 int main(void)
@@ -318,30 +622,37 @@ int main(void)
     LL_GPIO_SetPinMode(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_MODE_OUTPUT);
     LL_GPIO_SetPinSpeed(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_SPEED_FREQ_HIGH);
     LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_PWR);
-    LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_SYSCFG);
+    LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_SYSCFG|LL_APB2_GRP1_PERIPH_USART1);
+    /* No external UART output/input: explicitly keep both UART pin pairs analog. */
+    LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOB);
+    LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_6,LL_GPIO_MODE_ANALOG);
+    LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_7,LL_GPIO_MODE_ANALOG);
+    LL_GPIO_SetPinMode(GPIOA,LL_GPIO_PIN_2,LL_GPIO_MODE_ANALOG);
+    LL_GPIO_SetPinMode(GPIOA,LL_GPIO_PIN_3,LL_GPIO_MODE_ANALOG);
     LL_PWR_DisableUCPDDeadBattery();SystemClock_Config();
     LL_AHB1_GRP1_EnableClock(LL_AHB1_GRP1_PERIPH_DMAMUX1|LL_AHB1_GRP1_PERIPH_DMA1);
     LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_TIM2|LL_APB1_GRP1_PERIPH_TIM3|LL_APB1_GRP1_PERIPH_TIM4);
     NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
     NVIC_SetPriority(TIM2_IRQn,0);
+    NVIC_SetPriority(DMA1_Channel3_IRQn,2);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    sync_version=1;
+    load_test_version=1;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
-    if(DWT->CYCCNT==t){sync_fatal=S_INIT;goto done;}
+    if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
     MX_ADC2_Init();LL_mDelay(1);
     LL_ADC_StartCalibration(ADC2,LL_ADC_SINGLE_ENDED);t=DWT->CYCCNT;
     while(LL_ADC_IsCalibrationOnGoing(ADC2))
-        if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS){sync_fatal=S_INIT;goto done;}
+        if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS){load_test_fatal=S_INIT;goto done;}
     LL_mDelay(1);
-    for(uint32_t i=0;i<NPROFILES*2u;++i){
-        sync_index=i;sync_results[i]=run(i/2u,i&1u);
-        if(sync_results[i].status!=S_PASS){sync_fatal=sync_results[i].status;break;}
-        sync_index=i+1u;
+    for(uint32_t i=0;i<NPROFILES;++i){
+        load_test_index=i;load_test_results[i]=run(i);
+        if(load_test_results[i].status!=S_PASS){load_test_fatal=load_test_results[i].status;break;}
+        load_test_index=i+1u;
     }
 done:
-    stop_timers();sync_done=1;
+    stop_timers();uart_stop();load_test_done=1;
     while(1){lamp_low();dummy_low();}
 }
 
