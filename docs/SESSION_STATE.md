@@ -1,5 +1,11 @@
 # Session state — Strobe main firmware
 
+## E01C nonzero bus test accepted — 2026-12-16
+
+Owner reports 603.8 V initially, drifting toward 602.9 V over 30 s. Collector floating except divider, current unexcited; both expected near zero. All 62 entries pass, done=1/fatal=0/selfcheck=1/index=62, version symbol unavailable but layout matches v3. 11705 cycles all profiles. See docs/ADC_TEST.md for full derived results (commit 43b5d218f01e0ed696c7e1bdd63005f56d04bb6c). At 50k, 2.5-cycle bus error -1.7285 counts and current mean .683 counts; 12.5-cycle bus error -.37275 and current mean zero. At 500/600/652.17k all 12.5, bus errors -.06875/+.099/+.07075 counts, current means .012/.0295/.0525. At 500k with current acquisition 24.5 cycles, mean current .005, rare peaks persist. Provisional 500 kSPS/ch, 12.5/24.5/12.5 cycles, 1.74 us nominal scan and 260 ns slack. No final operating configuration approved yet; current gain, collector nonzero settling, transient response and physical PA11 state not validated. No further energized static test required at present. Next proposed E02 hardware timing with HV off/discharged and independent inhibition. No source/dev2/HMI/protocol changes.
+
+---
+
 ## E01C zero-voltage baseline accepted — 2026-12-16
 
 Owner supplied no-voltage results: all 62 entries status 2, done=1/fatal=0/selfcheck=1/index=62, version print concatenation error but layout matches v3. 2,555,392 retained scans, 11705 max processing cycles for every profile, 652172 Hz measured at highest rate; no reported acquisition faults. Near-zero mean codes, occasional peaks up to bus/current/collector 3/4/6. Full summary and per-test data in docs/ADC_TEST.md. Baseline passes; no source changes needed. Zero clipping prevents unbiased noise or settling/gain conclusions. Physical PA11 low measurement not reported. Next nonzero stimulus measurement using same firmware under owner's independent protections, actual applied voltage to be recorded. No dev2/HMI/protocol changes.
