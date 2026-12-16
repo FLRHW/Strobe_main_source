@@ -1,7 +1,11 @@
 /* E05 experimental raw telemetry formats. No calibrated energy or control. */
 #ifndef E05_WIRE_H
 #define E05_WIRE_H
+#ifdef SW_E05_LINK
+#include "e05b_wire.h"
+#else
 #include "strobe_wire.h"
+#endif
 #include "e03_sync.h"
 #define E05_PULSE_N 3u
 #define E05_PULSE_BYTES 32u
