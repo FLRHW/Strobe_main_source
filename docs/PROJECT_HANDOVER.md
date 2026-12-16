@@ -1,5 +1,21 @@
 # Project handover — Strobe main firmware
 
+## E02 isolated timer experiment implemented and offline build accepted — 2026-12-16
+
+Owner directs next firmware and reports divider chain discrepancies; measurements and replacement/calibration backlog described in docs/TIM_TEST.md. Separate `tim` branched from adc 91220d06aec554dd8ea83038691b297e57cbbd7e; E02 source 28fd9a9234a4fa5bd73b80c7f746a9fa322b9052, tested source/workflow revision bd1374a50c36f579828f941d1d923daa26eb67ca. TIM2 32-bit master (150 MHz) -> TIM1 ITR1 PWM2 single pulse -> PA8 status LED AF6 only; PA11 remains GPIO low and sampled during acquisition, not a reset-state guarantee. TIM1 OC1REF -> TIM3 ITR0 rising/falling internal capture; DWT disambiguates wraps; nine finite profiles covering 0.05–299.99 Hz and 10–999999 us. 16-bit pulse timer width quantisation explicit; no live reconfiguration, ADC acquisition or HMI/operational main. No change to dev2, adc, HMI, GUI or wire protocol. Native arithmetic/wrap tests passed, pinned ARM GNU 14.3.1 target compile/link with -O0/no LTO passed, zero compiler/linker warnings, FLASH 7016/65536 B, static SRAM 3848/32768 B. CI https://github.com/FLRHW/Strobe_main_source/actions/runs/49885774922 (job 153733209946). Hardware timing and pin states not yet verified. Follow docs/TIM_TEST.md: independently inhibited, HV isolated/discharged, no stimulus; run 60 s uninterrupted, return GDB result array. Internal measurement shares the clock and does not prove physical pin or absolute frequency. Subsequent E03 ADC/edge synchronisation only after acceptance; final pulse output channel and hardware/protection policy still to review.
+
+## Divider measurements — 2026-12-16
+Owner reports the divider resistors appear out of specification and intends to replace them eventually. Measured at approximately 60.5 V (chains identified by resistor designators, not assumed channel mapping):
+
+| Chain | Node voltages high to low (V) | Individual high-side resistor drops (V) | Low-node/input ratio |
+|---|---|---|---|
+| R21/R23/R26/R28 | 60.51, 44.83, 31.03, 13.73, 0.177 | 15.68, 13.80, 17.30, 13.553 | 0.002925 |
+| R20/R22/R25/R27 | 60.50, 44.15, 29.04, 14.79, 0.192 | 16.35, 15.11, 14.25, 14.598 | 0.003174 |
+
+The second measured division ratio is ~8.5% higher, broadly consistent with the ~7.9% higher collector ADC code in the corrected 60.5 V test if the first chain is bus and the second collector; mapping not independently confirmed. Within each high-side chain, maximum/minimum drop ratios ~1.276 and ~1.147 respectively. These are in-circuit voltages, not individually measured resistance tolerances; probe loading and other leakage paths not ruled out. Carry forward hardware replacement and subsequent multi-point calibration/settling checks. No firmware calibration adjustment now.
+
+---
+
 ## E01C dual-voltage stimulus accepted — 2026-12-16
 
 Earlier nominal 60 V run was bus-only due to disconnected collector line, not a collector fault. Corrected 60.5 V on both channels: all 62 entries pass, done=1/fatal=0/selfcheck=1/index=62, version symbol not found (layout matches v3), 11705 cycles each. Reference means bus/current/collector 219.789/0/237.127 counts. Both voltage channels show short-acquisition deficit at 2.5 cycles; 12.5 cycles adequate in this static test. At 500k mixed 12.5/24.5/12.5, relative bus delta +.0075/-.0085 and collector +.013/-.016 counts in rounds 1/2. Current mean rounds to zero, rare peaks persist. Retain provisional 500k mixed timing, no calibration changes. Full analysis in docs/ADC_TEST.md (commit 1df01f3d353600253d27fd7d7eef9914683ded47). Collector high-voltage/dynamic and nonzero current accuracy unvalidated. Next E02 de-energized hardware timing; no additional static sweep required. No source/dev2/HMI/protocol changes.
