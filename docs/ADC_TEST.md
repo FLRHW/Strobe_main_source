@@ -29,3 +29,26 @@ rate_hz is the requested rate; measured_hz is DWT-estimated from accepted block-
 - Compare -O0 with optimized builds later; this initial experiment keeps existing project optimization. Add scope timing marker and/or independent trigger/sample counter in a follow-up if needed.
 - Keep uniform full-rate DMA as initial baseline; compare cheap fixed-ratio and deadband reduction on bus/trend data after preserving full-rate peaks/edge-associated samples, validity, and event timing. Downsampling after conversion cannot reduce ADC/DMA traffic and value-dependent filtering has CPU cost; quantify before choosing. No thinning of data required for validated energy/peak calculations unless error bounds are demonstrated.
 - Later separate branches: tim (dummy logic hardware pulse generation), sync (variable-width/period edge correlation), load (processing/UART stress), lim (offline energy/power logic). Limiting behavior remains undecided; at minimum discuss inhibiting future pulses after an observed violation, not claiming current-pulse protection. HMI inputs for maximum discharge energy and average power plus main-side acknowledgement/limiting status are future protocol requirements; actual/effective width distinct from requested width. Acquisition accuracy takes precedence over UART throughput.
+
+
+## 2026-12-16 — First hardware results (owner GDB output)
+
+Owner reported adc_test_fatal=0, adc_test_index=13; all 13 profiles attempted. adc_test_done not included in pasted output. All successful cases: 1024 blocks, 262144 scans; profile 9 failed on first block (zero accepted blocks). Local build optimization and analogue stimulus conditions not explicitly confirmed; intended baseline Debug -O0. ADC codes close to zero suggest near-zero inputs, not a calibrated accuracy/settling test.
+
+| Profile | Status | Requested Hz | Sample cycles x2 | Stats | Measured Hz | Max process cycles | Max interval cycles | Min | Max | Sum |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| 0 | 2 | 100000 | 25 | 0 | 100000 | 23 | 384131 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 1 | 2 | 250000 | 25 | 0 | 249999 | 23 | 153797 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 2 | 2 | 400000 | 25 | 0 | 400000 | 28 | 96173 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 3 | 2 | 500000 | 25 | 0 | 499999 | 23 | 76859 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 4 | 2 | 600000 | 25 | 0 | 599999 | 28 | 64085 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 5 | 2 | 100000 | 25 | 1 | 100000 | 66158 | 384157 | 0,0,0 | 1,2,3 | 1905,5,7 |
+| 6 | 2 | 250000 | 25 | 1 | 250000 | 66153 | 153669 | 0,0,0 | 2,2,6 | 1975,4,11 |
+| 7 | 2 | 400000 | 25 | 1 | 399999 | 66158 | 96045 | 0,0,0 | 2,1,2 | 4365,1,14 |
+| 8 | 2 | 500000 | 25 | 1 | 500000 | 66163 | 76893 | 0,0,0 | 4,1,1 | 8698,7,23 |
+| 9 | 5 | 600000 | 25 | 1 | 0 | 66158 | 0 | 0,0,0 | 0,0,0 | 0,0,0 |
+| 10 | 2 | 500000 | 13 | 1 | 500000 | 66163 | 76893 | 0,0,0 | 3,4,1 | 5678,6,36 |
+| 11 | 2 | 250000 | 49 | 1 | 250000 | 66158 | 153669 | 0,0,0 | 4,1,3 | 3695,1,24 |
+| 12 | 2 | 100000 | 95 | 1 | 100000 | 66153 | 384157 | 0,0,0 | 3,1,1 | 1900,1,1 |
+
+12/13 pass; DMA-only 600 kSPS/channel passes; full statistics 500 kSPS/channel passes. Profile 9 status 5 is consistent with 66158 processing cycles > 64000 cycle half-buffer budget. At 500 kSPS full stats consumes ~86.2% of block deadline; at 400 kSPS ~68.9%; 250 kSPS ~43.1%. This is worst observed processing time fraction, not total CPU utilization (polling and other tasks excluded). No OVR/TE reported. Digital throughput milestone only: internal DWT rate is not an independent trigger count or external timing reference. No conclusion about absolute accuracy, high-amplitude input settling, dynamic response, pulse correlation, or operational firmware load. Next proposed step: repeat with confirmed compiler settings and optimized acquisition processing (e.g. -O2 for hot path), then safe known low-voltage nonzero/differing inputs and longer run; preserve 12.5-cycle sampling baseline. Do not infer safe operation at HV from these results. No source/protocol changes made for this record.
