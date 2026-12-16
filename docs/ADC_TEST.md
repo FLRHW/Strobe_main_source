@@ -154,3 +154,30 @@ Expected 3,1,0,1,62. If result array truncated, set print elements 0 then print 
 Source 2aa9ba6a77d2920e108cef724ee7f8abd2766964 on adc. Owner requested lamp enable held low, hardware protections independently handled; analogue access inconvenient, bus/collector stimulus available, current near zero. PA11 GPIO low early in main before clock config, no timer output mux or normal application. Reset/boot pin state not guaranteed by firmware. E01C version 3, 62 results, two reversed-order rounds of 15 tests each interleaved with 50 kSPS 247.5-cycle reference; >=20 ms warmup and >=250 ms acquisition per entry. Full-rate mean/SD/extrema; startup arithmetic selfcheck. See current E01C procedure in docs/ADC_TEST.md. CI https://github.com/FLRHW/Strobe_main_source/actions/runs/49875049631 passed native regressions and ARM build, zero warnings, FLASH 18308/65536, static SRAM 11688/32768. Hardware verification pending; de-energized baseline first, owner handles independent protection. No dev2/HMI/protocol changes.
 
 ---
+
+
+## 2026-12-16 — E01C zero-voltage baseline results
+
+Owner reports no voltage applied. GDB done=1, fatal=0, selfcheck=1, index=62; version print failed due to apparent concatenated command adc_test_resultsp, but result structure/count match E01C v3. All 62 entries status=2, all min codes zero, all max_process_cycles=11705. No reported OVR/TE/late/timeout/rate failure. 2,555,392 retained scans (7,666,176 ADC samples). Physical lamp-enable measurement not reported. All data below in bus/current/collector order; mean and SD in milli ADC counts, max in raw codes.
+
+| Test ID | Scans per entry | Measured Hz R1/R2 | Mean R1 | Mean R2 | SD R1 | SD R2 | Max R1 | Max R2 |
+|---:|---:|---|---|---|---|---|---|---|
+| 1 | 12544 | 50000/50000 | 8,2,12 | 5,1,7 | 91,47,110 | 70,36,83 | 1,1,1 | 1,1,1 |
+| 2 | 12544 | 49999/49999 | 4,0,0 | 9,0,0 | 61,0,8 | 94,0,8 | 1,0,1 | 1,0,1 |
+| 3 | 12544 | 49999/49999 | 5,0,0 | 10,0,0 | 70,0,0 | 99,0,0 | 1,0,0 | 1,0,0 |
+| 4 | 12544 | 49999/49999 | 8,0,0 | 4,0,0 | 86,0,0 | 61,0,0 | 1,0,0 | 1,0,0 |
+| 5 | 12544 | 49999/49999 | 4,0,0 | 6,0,0 | 63,0,0 | 80,0,53 | 1,0,0 | 1,0,6 |
+| 6 | 12544 | 50000/50000 | 10,0,0 | 12,0,0 | 98,0,0 | 110,0,12 | 1,0,0 | 1,0,1 |
+| 7 | 25088 | 99999/99999 | 8,0,0 | 6,0,0 | 86,0,6 | 78,0,0 | 1,0,1 | 1,0,0 |
+| 8 | 62720 | 249999/249999 | 6,0,0 | 18,0,0 | 78,0,0 | 134,3,5 | 2,0,0 | 2,1,1 |
+| 9 | 100096 | 399998/399998 | 15,0,0 | 24,0,0 | 122,12,16 | 153,0,7 | 3,4,5 | 1,0,1 |
+| 10 | 125184 | 499998/499998 | 11,0,0 | 18,0,0 | 102,5,15 | 131,0,8 | 2,2,5 | 1,0,2 |
+| 11 | 150016 | 599998/599998 | 21,0,0 | 16,0,0 | 144,7,10 | 127,0,6 | 1,2,3 | 3,0,2 |
+| 12 | 163072 | 652172/652172 | 23,0,0 | 20,0,0 | 149,0,4 | 140,2,7 | 1,0,1 | 2,1,2 |
+| 13 | 125184 | 499998/499998 | 23,0,0 | 9,0,0 | 148,4,6 | 95,2,4 | 1,1,1 | 2,1,1 |
+| 14 | 125184 | 499998/499998 | 13,0,0 | 18,0,0 | 111,2,6 | 131,0,14 | 1,1,1 | 2,0,5 |
+| 15 | 125184 | 499998/499998 | 8,0,0 | 24,0,0 | 88,0,0 | 152,2,8 | 1,0,0 | 3,1,2 |
+
+Reference ID 0: 12544 scans each, measured 50000 Hz, 16 per round, chronological bus means R1 [6,2,4,3,3,6,10,6,6,6,8,10,8,5,3,6], R2 [5,7,9,9,10,12,10,6,8,9,9,6,6,6,3,5]. All current/collector reference means round to zero. Reference bus SD R1 [77,47,64,50,51,80,101,77,77,77,88,101,89,67,58,77], R2 [67,83,94,94,100,106,98,78,88,95,93,76,74,73,55,73]. Reference bus max=1 all. Occasional reference collector max 6 and current max 1. Reference bus mean average 0.006625 counts, range 0.002–0.012. Highest observed max across entire run bus/current/collector=3/4/6. At shortest acquisition (2.5 cycles) small repeatable positive current/collector mean (0.0015/0.0095 counts averaged), not meaningful settling evidence at zero. At 12.5 cycles bus mean averaged over rounds 0.0075/0.007/0.012/0.0195/0.0145/0.0185/0.0215 at 50/100/250/400/500/600/652.17 kSPS. Zero floor clips negative excursions; reported SD is not unbiased noise estimate. No settling, gain, dynamic response or protection validation from zero stimulus.
+
+11705 cycles = 78.03 us, 15.24%/18.29%/19.88% of half-buffer budget at 500/600/652.17 kSPS. E01B 600k full-rate min/max/sum 7704 cycles; square sums increase observed cost by 52%, still well within deadline. Not total CPU load or worst-case. Baseline accepted; no firmware changes needed. Nonzero stimulus data pending under owner's independently verified protections; record actual applied voltage, keep same image and settings. No claim that physical PA11 state was measured.
