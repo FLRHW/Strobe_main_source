@@ -1,5 +1,43 @@
 # E05A — typed telemetry and bounded full-rate capture (tele branch)
 
+## E05A hardware acceptance — 2026-12-16
+
+Owner returned complete GDB attachment Pasted text(6).txt. Version=3, done=1, fatal=0, index=5, all five status=2. Same isolated test scope; PA11 commanded low, PA8 dummy, UART GPIO analog and software-fed RX, no stimulus inferred from procedure (not independently confirmed). Exact tested source/workflow f81b358a2a57569f7dea8d555acaeedba2ef73ed.
+
+| ID | Scans | Measured scans/s | Max block cycles | Deadline % | Slack us | Max stats/mirror cycles | Max load cycles | Max comm cycles |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1008384 | 499999 | 26840 | 34.95 | 333.07 | 14797 | 13676 | 25638 |
+| 1 | 1008384 | 500000 | 46710 | 60.82 | 200.60 | 14797 | 33546 | 25621 |
+| 2 | 1509632 | 499999 | 47408 | 61.73 | 195.95 | 14178 | 34340 | 25622 |
+| 3 | 1509632 | 499999 | 47240 | 61.51 | 197.07 | 14177 | 34076 | 25621 |
+| 4 | 2411008 | 499994 | 35277 | 45.93 | 276.82 | 13242 | 22113 | 25621 |
+
+7,447,040 three-channel scans (22,341,120 conversions), no late/ADC/DMA/count/ISR/edge-queue errors, maximum trigger lead 313, DMA lag 1. Worst block 47,408/76,800 cycles (316.05 us, 61.73%) vs E04B 30,810/76,800 (40.12%); profiles/work differ (typed packets, decode+validate check, 128-scan capture), not a direct optimization regression. Headroom 195.95 us; separate comm max 25,638 cycles not additive as a measured coincident workload or guaranteed bound.
+
+| ID | Period min–max ticks | Width min–max ticks | ISR max ticks | Clear / ambiguous edges | Interior samples/pulse | Windows complete |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 750002–750011 | 1490–1516 | 840 | 531 / 269 | 1–3 | 8 |
+| 1 | 750003–750013 | 1489–1515 | 847 | 516 / 284 | 1–3 | 8 |
+| 2 | 750000–750016 | 371248–371264 | 874 | 783 / 417 | 1234–1235 | 8 |
+| 3 | 750000–750016 | 371248–371264 | 874 | 785 / 415 | 1234–1235 | 8 |
+| 4 | 300000002–300000008 | 120000002–120000010 | 874 | 6 / 0 | 399997 | 6 |
+
+All 2003/2003 pulses counted (4006 edges), 2621 clear / 1385 ambiguous, zero empty pulse records. All 38 original five-scan edge diagnostics complete, no windows lost. Maximum absolute measured requested width error 16 cycles (106.7 ns), period error relative programmed 8 cycles (53.3 ns), max ISR 874 cycles (5.83 us). These are command timing relative to MCU clock, not scope measurements. Minimum interior coverage 1 scan for shortest 10 us pulse vs 2 in E04B: conservative guard and relative phase mean the short-pulse peak can substantially miss the true analog peak, no calibrated measurement/protection validation. Retained sample values near zero. Snapshot anchors 10295 and 10300, separation five trigger intervals (nominal 10 us), consistent but not exact edge/aperture measurement.
+
+| ID | Capture pairs | Edges | Captured scan triplets | Capture frames | Generated wave scans | Dropped wave scans | Retained wave scans/s* | Active TX utilisation |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 88.08% |
+| 1 | 4 | 8 | 1024 | 72 | 20163 | 0 | 9996.60 | 89.70% |
+| 2 | 6 | 12 | 1536 | 108 | 30188 | 0 | 9998.08 | 89.69% |
+| 3 | 6 | 12 | 1536 | 108 | 60376 | 27112 | 11016.47 | 97.04% |
+| 4 | 3 | 6 | 768 | 54 | 48216 | 0 | 9998.56 | 78.77% |
+
+*Includes final drain, denominator acquisition elapsed. Active TX utilisation uses completed active bytes only / acquisition time / (baud/10). All 19/19 capture pairs, 38 edge captures, 4864 scan triplets (overlapping windows possible), 342 capture frames complete/sent internally; no skipped, bad, or lost capture. Capture queue peak 8 in enabled profiles (paced/full not loss); high queue peak 3; feasible wave peak 4. All offered=queued+dropped and sent=queued, zero TX/RX parser/gaps/schedule/packet errors, TX IRQ completion counts 178/1511/2260/2452/3173 equal transmitted frames. All 2003 pulse records generated and no pulse/legacy loss. Profile 3 exclusively intentional waveform drops 1695 frames / 27112 scans (44.91%), ~11016 scans/s retained; profiles 0/1/2/4 all zero drops. Long-pulse drain 83.1 ms due to capture pacing; under 0.5s bound. New typed packet self-decode verifies actual encoded buffers but no remote UART receive or real analog energy/power.
+
+**Decision:** scoped E05A acceptance. Proceed (pending owner authorization) to E05B physical Main-to-HMI link on matched experimental branches, first deenergized with PA11 commanded low/no supply command/normal application; test actual RX DMA (prefer bounded circular/ring stream vs per-byte DMA re-arm at 1 Mbaud), frame decode and capture reassembly, sequence/gap handling and no losses on feasible profiles at 115200 and 1 Mbaud. Deliberate bandwidth-overload profile should drop only continuous waveform at source; physical errors distinguished from source drops. Check pin mux, receiver throughput, HMI buffer/CPU/flash limits separately before production UI/USB forwarding; actual voltage/current calibration, pulse accuracy and protective/live setting behavior remain unvalidated. No source changes/merge or production changes made at this acceptance.
+
+---
+
 ## Experiment boundary
 
 New experimental branch `tele` from accepted E04B `load` 341c9298322f3f3391489b10aeafebcdc522f652. No changes to load/dev2/adc/tim/sync, production HMI, GUI, physical link or production settings/control. Exact build revision f81b358a2a57569f7dea8d555acaeedba2ef73ed; main source 24ef112455a57e5cd834f890cb3a98fa56394c63. **PA11/LAMP_EN commanded low and checked throughout run; PA8 status LED only is pulsed.** Independently isolate/discharge/verify HV and retain independent hardware inhibition; no HV/current stimulus and no new wiring. Reset/programming pin state not guaranteed. USART1 TX uses peripheral/DMA/TC but PB6/PB7 GPIO remain analog, PA2/PA3 analog; no electrical data transmitted to HMI/supply. Software-fed RX as E04B, no control dispatch. No real analog transient, receiver or hardware-protection validation.
