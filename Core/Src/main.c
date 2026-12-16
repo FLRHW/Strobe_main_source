@@ -1,10 +1,11 @@
-/* E04: isolated legacy TIM2 / ADC / UART DMA load experiment.
+/* E04B: isolated legacy TIM2 / ADC / UART DMA load experiment.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
+#define SW_E04_FAST_CRC 1
 #include "strobe_wire.h"
 #pragma GCC pop_options
 
@@ -59,7 +60,6 @@ typedef struct {
 typedef struct {uint32_t boundary,rising;} EdgeEvent;
 typedef struct {uint8_t len,kind,n,data[SW_MAX_WIRE];} TxFrame;
 typedef struct {uint32_t head,tail;TxFrame q[E04_QCAP];} TxQueue;
-typedef struct {uint32_t n,ipeak,bus_first,bus_last,bus_min,col_peak;} Pulse;
 static WorkStats work;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
@@ -70,7 +70,7 @@ static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
 static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_rx,next_rx_diag,work_start;
 static SWParser rx_parser;
 static SWPeer rx_peer;
-static Pulse pulse;
+static E04Pulse pulse;
 static uint32_t pulse_active;
 void load_tx_irq(void);
 typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
@@ -243,13 +243,13 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
     if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
     else if(used+1u>work.high_peak)work.high_peak=used+1u;
 }
-static void wave_flush(uint32_t now)
+static __attribute__((optimize("O2"))) void wave_flush(uint32_t now)
 {
     if(!wave_n)return;
     wave_p[1]=(uint8_t)wave_n;
     offer(2u,SW_TELEMETRY,wave_p,wave_n,now);wave_n=0;
 }
-static void pulse_flush(uint32_t now)
+static __attribute__((optimize("O2"))) void pulse_flush(uint32_t now)
 {
     if(!pulse_n)return;
     pulse_p[1]=(uint8_t)pulse_n;
@@ -290,15 +290,24 @@ static __attribute__((optimize("O2"))) void pulse_finish(void)
  * so edge metadata is published before any candidate scan is consumed. */
 static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
 {
-    for(uint32_t i=base;i<base+SYNC_HALF;++i) {
+    const uint32_t end=base+SYNC_HALF;
+    /* Both the delayed half and its mirror rows are contiguous. New ISR
+     * events published while consuming it cannot refer to this old half. */
+    _Static_assert(SYNC_HALF<=E04_SPAN_MAX,"span bound");
+    _Static_assert(SYNC_MIRROR%SYNC_HALF==0u,"aligned mirror halves");
+    for(uint32_t i=base;i<end;) {
+        uint32_t stop=end;
         while(edge_tail!=edge_head) {
             __DMB();
             EdgeEvent e=edge_queue[edge_tail&(E04_EDGE_CAP-1u)];
-            if(e.boundary>i)break;
+            if(e.boundary>i){
+                if(e.boundary<stop)stop=e.boundary;
+                break;
+            }
             if(e.boundary<i)++work.edge_order_bad;
             if(e.rising) {
                 if(pulse_active)++work.edge_order_bad;
-                pulse=(Pulse){.bus_min=4095u};pulse_active=1;
+                pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
             } else {
                 if(!pulse_active)++work.edge_order_bad;
                 else pulse_finish();
@@ -306,16 +315,19 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
             }
             ++edge_tail;
         }
-        const uint16_t *v=mirror[i&(SYNC_MIRROR-1u)];
-        if(pulse_active) {
-            uint32_t vb=v[0],ic=v[1],vc=v[2];
-            if(!pulse.n)pulse.bus_first=vb;
-            pulse.bus_last=vb;if(vb<pulse.bus_min)pulse.bus_min=vb;
-            if(ic>pulse.ipeak)pulse.ipeak=ic;
-            if(vc>pulse.col_peak)pulse.col_peak=vc;
-            ++pulse.n;work.sum_current+=ic;work.sum_raw_product+=(uint64_t)ic*vc;
+        if(pulse_active)
+            e04_accum_span(&pulse,&mirror[i&(SYNC_MIRROR-1u)],stop-i,
+                           &work.sum_current,&work.sum_raw_product);
+        /* Match E04 ordering: waveform records before the next edge,
+         * with the edge itself handled before its boundary sample. */
+        if(wave_step){
+            if(next_wave<i){++work.edge_order_bad;return;}
+            while(next_wave<stop){
+                wave_add(next_wave,mirror[next_wave&(SYNC_MIRROR-1u)]);
+                next_wave+=wave_step;
+            }
         }
-        if(wave_step && i==next_wave){wave_add(i,v);next_wave+=wave_step;}
+        i=stop;
     }
 }
 /* Software-fed input exercises the actual wire parser and peer checking;
@@ -340,7 +352,7 @@ static __attribute__((optimize("O2"))) void rx_once(uint8_t type,uint32_t now)
        (type==SW_SETTINGS&&!sw_settings_valid(f.p)))++work.rx_errors;
     else ++work.rx_frames;
 }
-static int due(uint32_t now,uint32_t *next,uint32_t delta)
+static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint32_t delta)
 {
     if((int32_t)(now-*next)<0)return 0;
     *next+=delta;
@@ -456,7 +468,7 @@ static void stop_timers(void)
 
 /* Mirrors full scan data for delayed edge-window extraction; full-rate
  * statistics as in E01C, using 32-bit block and 64-bit run sums. */
-#define ACC(c,val) do{uint32_t x=(val);if(x<mn##c)mn##c=x;if(x>mx##c)mx##c=x;sum##c+=x;sq##c+=x*x;dst[c]=(uint16_t)x;}while(0)
+#define ACC(c,val) do{uint32_t x=(val);if(x<mn##c)mn##c=x;if(x>mx##c)mx##c=x;sum##c+=x;sq##c+=x*x;row[c]=(uint16_t)x;}while(0)
 static __attribute__((optimize("O2"),noinline))
 void process_block(Stats *a,uint32_t off,uint32_t base)
 {
@@ -464,8 +476,9 @@ void process_block(Stats *a,uint32_t off,uint32_t base)
     uint32_t mx0=a->max[0],mx1=a->max[1],mx2=a->max[2];
     uint32_t sum0=0,sum1=0,sum2=0,sq0=0,sq1=0,sq2=0;
     const volatile uint16_t *p=&dma[off];
-    for(uint32_t k=0;k<SYNC_HALF;++k,p+=3) {
-        uint16_t *dst=mirror[(base+k)&(SYNC_MIRROR-1u)];
+    uint16_t (*dst)[3]=&mirror[base&(SYNC_MIRROR-1u)];
+    for(uint32_t k=0;k<SYNC_HALF;++k,p+=3,++dst) {
+        uint16_t *row=*dst;
         ACC(0,p[0]);ACC(1,p[1]);ACC(2,p[2]);
     }
     a->min[0]=mn0;a->min[1]=mn1;a->min[2]=mn2;
@@ -490,9 +503,10 @@ static int validate_count(Result *r)
     }
     return 0;
 }
-static void fill_windows(Result *r)
+static __attribute__((optimize("O2"))) void fill_windows(Result *r)
 {
     uint32_t n=window_count,f=frontier;
+    if(r->windows_complete+r->windows_lost==n)return;
     for(uint32_t i=0;i<n;++i) {
         volatile Window *w=&load_test_windows[active_profile][i];
         if(w->complete)continue;
@@ -637,7 +651,7 @@ int main(void)
     NVIC_SetPriority(DMA1_Channel3_IRQn,2);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=1;
+    load_test_version=2;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
