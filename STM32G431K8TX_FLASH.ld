@@ -45,8 +45,12 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 32K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 64K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 62K
+  E11_NV (r) : ORIGIN = 0x0800F800, LENGTH = 2K
 }
+
+_e11_nv_start = ORIGIN(E11_NV);
+_e11_nv_end = ORIGIN(E11_NV) + LENGTH(E11_NV);
 
 /* Sections */
 SECTIONS
@@ -185,3 +189,4 @@ SECTIONS
 
   .ARM.attributes 0 : { *(.ARM.attributes) }
 }
+

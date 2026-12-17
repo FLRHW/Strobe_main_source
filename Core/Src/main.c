@@ -1,15 +1,16 @@
-/* E10: continuous live control, PA8 dummy only, PA11 stays low. */
+/* E11: physical PA11 pulse output, logic-only bench; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
-#include "e10_live.h"
+#include "e11_live.h"
+#include "e11_nv.h"
 #include "e09_live.h"
 #include "strobe_request.h"
 #define LINK_RX_N 512u
 #include "e05b_dma.h"
-#include "e05c_transport.h"
+
 #pragma GCC pop_options
 
 void SystemClock_Config(void);
@@ -34,6 +35,13 @@ static uint32_t last_ms,metrics_id;
 static volatile uint32_t period_valid,width_ticks_last,period_ticks_last;
 static uint32_t pulse_ms,cal_pending,cal_wait,cal_id,cal_mask,cal_ref,cal_serial;
 static uint8_t cal_result[64];
+static E11Config nv={.cap=SW_CAP_DEFAULT},nv_next;
+static E11Fit candidate[2];
+static uint32_t zero_mask,preview_mask,preview_id,save_pending,save_result,nv_serial;
+static uint32_t raw_ms,scale_mask,scaled[2];
+static volatile uint32_t pin_hi_seen,pin_lo_seen,pin_bad;
+static void clear_preview(void){zero_mask=preview_mask=preview_id=0;}
+
 static void inhibit(uint32_t target);
 static void pulse_start(void);
 static void stop_timers(void);
@@ -101,8 +109,7 @@ void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
 
     }
 }
-/* Keep dev2 steady-state branch ordering and ARR arithmetic. Only the pin
- * is substituted. Instrumentation around write is explicit, no live edits. */
+/* Preserve E10 validated branch ordering and ARR arithmetic. PA11 now drives the physical enable. */
 void sync_tim2_irq(void)
 {
     uint32_t start=DWT->CYCCNT,entry=TIM2->CNT;
@@ -113,7 +120,7 @@ void sync_tim2_irq(void)
     if(outen) {
         rising=0;
         plo=TIM3->CNT;lo=DWT->CYCCNT;
-        LL_GPIO_ResetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);
+        LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
         hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
         outen=0;LL_TIM_SetAutoReload(TIM2,low_arr);
     } else {
@@ -124,7 +131,7 @@ void sync_tim2_irq(void)
         if(commit){__DMB();high_arr=staged_high;low_arr=staged_low;}
         LL_TIM_SetAutoReload(TIM2,high_arr);
         plo=TIM3->CNT;lo=DWT->CYCCNT;
-        LL_GPIO_SetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);
+        LL_GPIO_SetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
         hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
         outen=1;
         if(commit){++timing.changes;applied_id=staged_id;__DMB();pending_plan=0u;}
@@ -149,9 +156,11 @@ void sync_tim2_irq(void)
     }
     if(TIM2->ARR!=(rising?high_arr:low_arr))++timing.arr_bad;
     record_edge(rising,lo,hi,plo,phi,count,check);
+    if((GPIOA->IDR&LAMP_EN_Pin)!=0){if(rising)++pin_hi_seen;else ++pin_bad;}
+    else {if(!rising)++pin_lo_seen;else ++pin_bad;}
     if(entry>edge.max_entry_cnt)edge.max_entry_cnt=entry;
     if(TIM2->SR&TIM_SR_UIF) {
-        ++edge.overrun;TIM2->CR1=0;dummy_low();finished=1;
+        ++edge.overrun;TIM2->CR1=0;lamp_low();dummy_low();finished=1;
     } else if(!rising && stop_requested) {
         TIM2->CR1=0;finished=1;
     }
@@ -407,7 +416,7 @@ static __attribute__((optimize("O2"))) void apply_service(void){
  * Only a complete plan is published, at a rising boundary. */
 static void settings_receive(SWFrame *f){
     ++timing.requests;
-    if(!ctl.peer||fault)return;
+    if(!ctl.peer||fault||save_pending)return;
     for(unsigned retry=0;retry<3u;++retry){
         apply_service();
         SWRequest next=shadow;
@@ -437,8 +446,7 @@ static void settings_receive(SWFrame *f){
     }
     ++timing.stage_bad;
 }
-/* Stop admitting rising edges immediately; a high dummy interval ends
- * naturally at its falling edge. Physical PA11 remains low throughout. */
+/* No new rising edge after inhibit; high interval ends at its natural falling edge. */
 static void inhibit(uint32_t target){
     stop_target=target;uint32_t mask=__get_PRIMASK();__disable_irq();
     stop_requested=1;
@@ -450,13 +458,27 @@ static void lose_peer(void){
     if(!fault)inhibit(E10_WAIT);
     ctl.peer=0;ctl.last_cmd=ctl.cmd_result=ctl.cmd_op=0;
     shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
-    cal_pending=cal_wait=0;wave_n=0;
+    cal_pending=cal_wait=0;clear_preview();wave_n=0;
     ++rx_total_errors;
 }
 static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
     e10_packet(cal_result,E10_CAL_RESULT,ctl.peer,id);sw_put32(cal_result+16,status);
     sw_put32(cal_result+20,mask);sw_put32(cal_result+24,ref);
     if(status==E10_OK){
+        for(unsigned i=0;i<2;++i){
+            uint32_t bit=1u<<(2*i),c=2*i;
+            if(!(mask&bit))continue;
+            preview_mask&=~bit;
+            if(!ref)zero_mask&=~bit;
+            if(!e11_capture_valid(raw_mean[c],raw_minmax[c],ref))continue;
+            if(!ref){candidate[i].zero=raw_mean[c];zero_mask|=bit;}
+            else if(zero_mask&bit){
+                candidate[i].high=raw_mean[c];candidate[i].ref=ref;
+                if(e11_fit_valid(candidate[i]))preview_mask|=bit;
+            }
+        }
+        preview_id=id;
+        sw_put32(cal_result+52,zero_mask);sw_put32(cal_result+56,preview_mask);sw_put32(cal_result+60,preview_id);
         sw_put32(cal_result+28,raw_serial);sw_put32(cal_result+32,last_raw_n);
         sw_put32(cal_result+36,raw_mean[0]);sw_put32(cal_result+40,raw_mean[2]);
         sw_put32(cal_result+44,raw_minmax[0]);sw_put32(cal_result+48,raw_minmax[2]);
@@ -466,7 +488,7 @@ static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
 static void control_receive(const SWFrame *f){
     const uint8_t *p=f->p;
     uint32_t op=sw_get32(p+4),peer=sw_get32(p+8),id=sw_get32(p+12),arg=sw_get32(p+16);
-    if(!peer||peer!=f->boot||!id)return;
+    if(!peer||peer!=f->boot||!id||save_pending)return;
     if(op==E10_HELLO){
         if(!e05_zero(p+16,48))return;
         if(fault)return;
@@ -474,7 +496,7 @@ static void control_receive(const SWFrame *f){
         inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
         shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
         rx_seq=(uint16_t)(f->seq+1u);last_request=DWT->CYCCNT;++link_epoch;
-        cal_pending=cal_wait=0;wave_n=0;return;
+        cal_pending=cal_wait=0;clear_preview();wave_n=0;return;
     }
     if(peer!=ctl.peer||fault)return;
     if(id==ctl.last_cmd){
@@ -485,7 +507,7 @@ static void control_receive(const SWFrame *f){
     uint32_t status=E10_DENIED;
     if(op==E10_ARM){
         if(e05_zero(p+20,44)&&history_ready&&!cal_wait&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending)){
-            ctl.state=E10_ARMED;status=E10_OK;
+            ctl.state=E10_ARMED;clear_preview();status=E10_OK;
         }
     }else if(op==E10_DISARM){
         if(e05_zero(p+16,48)){inhibit(E10_INHIBITED);status=E10_OK;}
@@ -499,6 +521,25 @@ static void control_receive(const SWFrame *f){
             cal_wait=1;cal_id=id;cal_mask=arg;cal_ref=mv;cal_serial=raw_serial+2u;
             memset(cal_result,0,sizeof cal_result);
         }else reply_cal(id,arg,mv,status);
+    }else if(op==E11_CAL_SAVE||op==E11_CAP_SAVE){
+        save_result=0;
+        uint32_t token=sw_get32(p+20);
+        status=E10_INVALID;
+        if(ctl.state!=E10_INHIBITED||cal_wait||shadow.pending||!shadow.configured_id)status=E10_DENIED;
+        else if(e05_zero(p+24,40)&&op==E11_CAP_SAVE&&token==0&&arg==shadow.configured[3]&&arg==nv.cap&&nv.generation){status=E10_OK;save_result=1;}
+        else if(e05_zero(p+24,40)&&nv_slot<E11_NV_SLOTS&&nv.generation<UINT32_MAX){
+            nv_next=nv;
+            if(op==E11_CAL_SAVE&&arg&&(arg&~E11_CAL_MASK)==0&&(preview_mask&arg)==arg&&token==preview_id){
+                for(unsigned i=0;i<2;++i)if(arg&(1u<<(2*i)))nv_next.fit[i]=candidate[i];
+                nv_next.mask|=arg;status=E10_OK;
+            }else if(op==E11_CAP_SAVE&&token==0&&arg==shadow.configured[3]&&sw_cap_valid(arg)){
+                nv_next.cap=arg;status=E10_OK;
+            }
+            if(status==E10_OK){
+                if(op==E11_CAP_SAVE&&nv.generation&&nv_next.cap==nv.cap){save_result=1;}
+                else{++nv_next.generation;save_pending=1;save_result=0;clear_preview();}
+            }
+        }
     }
     ctl.last_cmd=id;ctl.cmd_op=op;ctl.cmd_result=status;
 }
@@ -540,11 +581,25 @@ static void raw_packet(uint32_t now){
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
+static void nv_packet(uint32_t now){
+    uint8_t p[64];e10_packet(p,E11_NV_STATUS,ctl.peer,++nv_serial);
+    const uint32_t words[]={nv.cap,nv.mask,nv.generation,zero_mask,preview_mask,preview_id,
+        scale_mask,scaled[0],scaled[1],nv_slot,save_result,pin_bad};
+    for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
+static void cal_info_packet(uint32_t now){
+    uint8_t p[64];e10_packet(p,E11_CAL_INFO,ctl.peer,nv.generation);
+    const uint32_t words[]={nv.mask,nv.cap,nv.fit[0].zero,nv.fit[0].high,nv.fit[0].ref,
+        nv.fit[1].zero,nv.fit[1].high,nv.fit[1].ref,pin_hi_seen,pin_lo_seen,pin_bad,raw_serial};
+    for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
 static Result run_stats;
 static void metrics_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_METRICS,ctl.peer,++metrics_id);
     const uint32_t words[]={run_stats.status,run_stats.max_block_cycles,run_stats.max_process_cycles,run_stats.max_dma_lag,
-        timing.width_bad+timing.period_bad+timing.arr_bad+timing.stage_bad+edge.overrun+edge.scan_count_bad+edge_overflow+work.edge_order_bad,
+        timing.width_bad+timing.period_bad+timing.arr_bad+timing.stage_bad+pin_bad+edge.overrun+edge.scan_count_bad+edge_overflow+work.edge_order_bad,
         rx_total_errors,tx_irq_errors,work.dropped[0]+work.dropped[1]+work.dropped[2]+work.dropped[3],
         work.wave_samples,work.capture_edges,timing.commits,timing.changes};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
@@ -564,17 +619,22 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(ctl.peer&&DWT->CYCCNT-last_request>SYNC_CLOCK/2u)lose_peer();
     if(due(now,&next_tele,SYNC_CLOCK/20u)){
         uint8_t p[110]={0};if(shadow.configured_id||shadow.pending)sw_request_report(&shadow,p);
-        p[22]=1u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
-        if(ctl.state==E10_RUNNING&&width_ticks_last){
-            uint16_t valid=1u<<11;sw_put32(p+96,(width_ticks_last+75u)/150u);
-            if(period_ticks_last){valid|=1u<<12;sw_put32(p+100,(uint32_t)(15000000000ULL/period_ticks_last));}
-            sw_put16(p+26,valid);sw_put32(p+36,pulse_ms);
+        p[22]=ctl.state==E10_RUNNING||ctl.state==E10_ARMED||ctl.state==E10_STOPPING?2u:3u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
+        uint16_t valid=0;
+        if(raw_valid&&(scale_mask&1u)){
+            valid|=1u;sw_put32(p+52,scaled[0]);sw_put32(p+36,raw_ms);
         }
+        if(ctl.state==E10_RUNNING&&width_ticks_last){
+            valid|=1u<<11;sw_put32(p+96,(width_ticks_last+75u)/150u);
+            if(period_ticks_last){valid|=1u<<12;sw_put32(p+100,(uint32_t)(15000000000ULL/period_ticks_last));}
+            if(!(valid&1u)||(uint32_t)(last_ms-pulse_ms)>(uint32_t)(last_ms-raw_ms))sw_put32(p+36,pulse_ms);
+        }
+        sw_put16(p+26,valid);
         offer(0,SW_TELEMETRY,p,0,now);status_packet(now);
     }
     if(due(now,&next_diag,SYNC_CLOCK/5u)){
         if(raw_valid)raw_packet(now);
-        metrics_packet(now);
+        metrics_packet(now);nv_packet(now);cal_info_packet(now);
     }
     if(cal_wait&&(ctl.state!=E10_INHIBITED||fault)){reply_cal(cal_id,cal_mask,cal_ref,E10_DENIED);cal_wait=0;}
     if(cal_wait&&(int32_t)(raw_serial-cal_serial)>=0){reply_cal(cal_id,cal_mask,cal_ref,E10_OK);cal_wait=0;}
@@ -715,7 +775,11 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
         last_raw_n=E10_RAW_BLOCKS*SYNC_HALF;
         for(unsigned c=0;c<3;++c){raw_mean[c]=(uint32_t)((1000u*a->sum[c])/last_raw_n);
             raw_minmax[c]=(a->max[c]<<16)|a->min[c];}
-        *a=(Stats){.min={4095,4095,4095}};raw_blocks=0;raw_valid=1;++raw_serial;
+        *a=(Stats){.min={4095,4095,4095}};raw_blocks=0;raw_valid=1;++raw_serial;raw_ms=last_ms;
+        scale_mask=0;
+        for(unsigned i=0;i<2;++i){unsigned c=2*i;uint32_t bit=1u<<c;
+            if((nv.mask&bit)&&(raw_minmax[c]>>16)<4095u&&e11_scale(nv.fit[i],raw_mean[c],&scaled[i]))scale_mask|=bit;
+        }
     }
     if(frontier>=2u*SYNC_HALF)history_ready=1;
     if(history_ready)work_block(frontier-2u*SYNC_HALF);
@@ -742,13 +806,31 @@ static void run(void){
         if(!fault){
             run_stats.status=block(&run_stats,&a,&last);
             if(run_stats.status!=S_RUNNING)fault=run_stats.status;
-            else if(GPIOA->IDR&LAMP_EN_Pin)fault=S_PIN;
+            else if(pin_bad||((ctl.state==E10_WAIT||ctl.state==E10_INHIBITED)&&(GPIOA->IDR&LAMP_EN_Pin)))fault=S_PIN;
             else if(tx_irq_errors||work.packet_bad)fault=S_UART;
             else if(work.capture_bad||edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]||work.dropped[2]||work.dropped[3])fault=S_WORK;
             else if(timing.width_bad||timing.period_bad||timing.arr_bad||timing.stage_bad||edge.overrun||edge.scan_count_bad)fault=S_EDGE;
-            if(fault){stop_timers();(void)adc_stop();ctl.state=E10_FAULT;pending_plan=0;active_adc=0;raw_valid=0;}
+            if(fault){stop_timers();(void)adc_stop();ctl.state=E10_FAULT;pending_plan=0;active_adc=0;raw_valid=0;scale_mask=0;}
         }
         comm_service();
+        if(save_pending&&!fault){
+            stop_timers();active_adc=0;raw_valid=0;scale_mask=0;
+            bool ok=adc_stop()&&nv_save(&nv_next);
+            if(ok)nv=nv_next;
+            save_result=ok?1u:2u;
+            ctl.cmd_result=ok?E10_OK:E10_INVALID;
+            uint32_t begin=DWT->CYCCNT;
+            /* Drain queued reports and publish verified save status, no new
+               work; control_receive ignores commands during save. Reboot
+               reestablishes fresh acquisition/ownership, never auto-arms. */
+            while(DWT->CYCCNT-begin<SYNC_CLOCK/4u){
+                uint32_t now=DWT->CYCCNT;last_ms=e10_clock(&clock_ms,now);
+                tx_service();link_poll();
+                if(due(now,&next_tele,SYNC_CLOCK/20u)){status_packet(now);nv_packet(now);}
+                tx_service();
+            }
+            NVIC_SystemReset();
+        }
         if(!fault&&ctl.state==E10_STOPPING&&finished){
             TIM2->DIER=0;NVIC_DisableIRQ(TIM2_IRQn);TIM2->SR=0;NVIC_ClearPendingIRQ(TIM2_IRQn);
             ctl.state=stop_target;
@@ -769,6 +851,7 @@ int main(void)
     LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOA);
     lamp_low();LL_GPIO_SetPinOutputType(LAMP_EN_GPIO_Port,LAMP_EN_Pin,LL_GPIO_OUTPUT_PUSHPULL);
     LL_GPIO_SetPinMode(LAMP_EN_GPIO_Port,LAMP_EN_Pin,LL_GPIO_MODE_OUTPUT);
+    LL_GPIO_SetPinSpeed(LAMP_EN_GPIO_Port,LAMP_EN_Pin,LL_GPIO_SPEED_FREQ_HIGH);
     dummy_low();LL_GPIO_SetPinOutputType(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_OUTPUT_PUSHPULL);
     LL_GPIO_SetPinMode(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_MODE_OUTPUT);
     LL_GPIO_SetPinSpeed(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_SPEED_FREQ_HIGH);
@@ -791,6 +874,7 @@ int main(void)
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){fault=S_INIT;goto done;}
+    nv_load(&nv);
     MX_ADC2_Init();LL_mDelay(1);
     LL_ADC_StartCalibration(ADC2,LL_ADC_SINGLE_ENDED);t=DWT->CYCCNT;
     while(LL_ADC_IsCalibrationOnGoing(ADC2))

@@ -17,7 +17,7 @@ harness = r'''
 #include <string.h>
 #include "e03_sync.h"
 #include "e04_load.h"
-#include "e10_live.h"
+#include "e11_live.h"
 static E10Control ctl={.peer=1};
 
 #define __DMB() ((void)0)
@@ -122,7 +122,7 @@ int main(void){
         }
     }
     }
-    puts("E10 actual work_block replay matches per-scan reference, including scan index rollover");
+    puts("E11 actual work_block replay matches per-scan reference, including scan index rollover");
     return 0;
 }
 '''
