@@ -1,4 +1,4 @@
-/* E13: multipoint measurement-only calibration and persistence; no supply control. */
+/* E14: multipoint measurement-only calibration and persistence; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
@@ -37,7 +37,7 @@ static uint32_t pulse_ms,cal_pending,cal_wait,cal_id,cal_mask,cal_ref,cal_serial
 static uint8_t cal_result[64];
 static E13Config nv={.cap=SW_CAP_DEFAULT},nv_next;
 static E13Fit candidate[2];
-static uint32_t fit_turn;
+static uint32_t fit_turn,fit_chunk;
 static uint32_t zero_mask,preview_mask,preview_id,save_pending,save_result,nv_serial;
 static uint32_t raw_ms,scale_mask,scaled[2];
 static volatile uint32_t pin_hi_seen,pin_lo_seen,pin_bad;
@@ -73,7 +73,7 @@ static volatile uint32_t finished,high_arr,low_arr;
 static volatile EdgeStats edge;
 static void lamp_low(void){LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);}
 static void dummy_low(void){LL_GPIO_ResetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);}
-/* E13 measurement-only image: TIM2 cannot start; even an unexpected IRQ
+/* E14 measurement-only image: TIM2 cannot start; even an unexpected IRQ
  * drives the output low. The validated E11 pulse generator remains in E11. */
 void sync_tim2_irq(void)
 {
@@ -511,18 +511,33 @@ static void cal_info_packet(uint32_t now){
  * Flags: channel bit 1/4, candidate bit 8, mathematically valid bit 16.
  * id is flash generation for stored points, preview token for candidate. */
 static void fit_packet(uint32_t now){
-    unsigned k=fit_turn++&3u,i=k&1u,draft=k>>1;
+    unsigned k=fit_turn&3u,i=k&1u,draft=k>>1;
     uint32_t bit=1u<<(2*i);
     E13Fit *f=draft?&candidate[i]:&nv.fit[i];
+    if(fit_chunk*4u>=f->n)fit_chunk=0;
     uint32_t valid=(draft?preview_mask:nv.mask)&bit;
     uint8_t p[64];e10_packet(p,E13_CAL_POINTS,ctl.peer,draft?preview_id:nv.generation);
-    sw_put32(p+16,bit|(draft?8u:0u)|(valid?16u:0u));
+    sw_put32(p+16,bit|(draft?8u:0u)|(valid?16u:0u)|(fit_chunk<<5));
     sw_put32(p+20,f->n);sw_put32(p+24,f->gain);sw_put32(p+28,f->maxerr);
-    for(unsigned j=0;j<E13_POINTS;++j){
-        sw_put32(p+32+8*j,f->p[j].raw);sw_put32(p+36+8*j,f->p[j].mv);
+    for(unsigned j=0;j<4&&fit_chunk*4u+j<f->n;++j){
+        unsigned n=fit_chunk*4u+j;
+        sw_put32(p+32+8*j,f->p[n].raw);sw_put32(p+36+8*j,f->p[n].mv);
     }
+    if(++fit_chunk*4u>=f->n){fit_chunk=0;++fit_turn;}
     offer(0,SW_CONTROL,p,0,now);
 }
+static void scale_packet(uint32_t now){
+    uint32_t extrap=0;
+    for(unsigned i=0;i<2;++i){
+        const E13Fit *f=&nv.fit[i];uint32_t bit=1u<<(2*i);
+        if((scale_mask&bit)&&f->n&&raw_mean[2*i]>f->p[f->n-1u].raw)extrap|=bit;
+    }
+    uint8_t p[64];e10_packet(p,E14_SCALE,ctl.peer,raw_serial);
+    const uint32_t words[]={nv.generation,raw_mean[0],raw_mean[2],scale_mask&1u?scaled[0]:0,scale_mask&4u?scaled[1]:0,scale_mask,extrap,raw_mean[1],(raw_mean[1]*44u+136u)/273u};
+    for(unsigned i=0;i<9;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
+
 static Result run_stats;
 static void metrics_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_METRICS,ctl.peer,++metrics_id);
@@ -569,6 +584,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(cal_wait&&(int32_t)(raw_serial-cal_serial)>=0){reply_cal(cal_id,cal_mask,cal_ref,E10_OK);cal_wait=0;}
     if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
     if(diag&&tx_high.head-tx_high.tail<E04_QCAP)fit_packet(now);
+    if(diag&&raw_valid&&tx_high.head-tx_high.tail<E04_QCAP)scale_packet(now);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();

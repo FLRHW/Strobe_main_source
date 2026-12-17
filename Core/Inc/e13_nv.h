@@ -43,12 +43,14 @@ static bool nv_read(unsigned slot,E11Record *r){
 }
 static bool nv_blank(const E11Record *r){for(unsigned i=0;i<E11_NV_WORDS;++i)if(r->word[i]!=UINT32_MAX)return false;return true;}
 /* Legacy records occupy one physical 64-byte slot; E13 records occupy
- * two consecutive slots. First half identifies transaction; final
- * doubleword in second half commits it. Torn/nonblank slots never reused. */
-static bool nv_read13(unsigned slot,E13Record *r){
-    E11Record a,b;
-    if(slot+1u>=E11_NV_SLOTS||!nv_read(slot,&a)||!nv_read(slot+1u,&b))return false;
-    memcpy(r->word,a.word,sizeof a);memcpy(r->word+E11_NV_WORDS,b.word,sizeof b);
+ * two consecutive slots; E14 records occupy four. The final
+ * doubleword commits the entire transaction. Torn/nonblank slots never reused. */
+static bool nv_read_span(unsigned slot,unsigned span,uint32_t *w){
+    if(slot+span>E11_NV_SLOTS)return false;
+    for(unsigned i=0;i<span;++i){
+        E11Record r;if(!nv_read(slot+i,&r))return false;
+        memcpy(w+i*E11_NV_WORDS,r.word,sizeof r);
+    }
     return true;
 }
 static void nv_load(E13Config *c){
@@ -59,10 +61,12 @@ static void nv_load(E13Config *c){
         if(!nv_read(i,&r)){nv_slot=i+1u;continue;}
         if(nv_blank(&r))continue;
         nv_slot=i+1u;
-        if(r.word[0]==E13_NV_MAGIC&&i+1u<E11_NV_SLOTS){
+        if(r.word[0]==E13_NV_MAGIC||r.word[0]==E13_OLD_MAGIC){
+            unsigned span=r.word[0]==E13_NV_MAGIC?E13_NV_SPAN:2u;
             E13Record full;
-            if(nv_read13(i,&full)&&e13_decode(&full,&v)&&v.generation>c->generation)*c=v;
-            nv_slot=++i+1u; /* reserve continuation even if blank/torn */
+            if(nv_read_span(i,span,full.word)&&
+                (span==E13_NV_SPAN?e13_decode(&full,&v):e14_import13(full.word,&v))&&v.generation>c->generation)*c=v;
+            i+=span-1u;nv_slot=i+1u> E11_NV_SLOTS?E11_NV_SLOTS:i+1u;
         }else if(e13_import(&r,&v)&&v.generation>c->generation)*c=v;
     }
 }
@@ -73,9 +77,9 @@ static bool nv_wait(void){
     return true;
 }
 static bool nv_save(const E13Config *c){
-    E13Record r,verify;E11Record a,b;E13Config decoded;
-    if(!nv_geometry()||nv_slot+E13_NV_SPAN>E11_NV_SLOTS||!e13_encode(&r,c)||
-       !nv_read(nv_slot,&a)||!nv_read(nv_slot+1u,&b)||!nv_blank(&a)||!nv_blank(&b)||!nv_wait())return false;
+    E13Record r,verify;E11Record a;E13Config decoded;
+    if(!nv_geometry()||nv_slot+E13_NV_SPAN>E11_NV_SLOTS||!e13_encode(&r,c)||!nv_wait())return false;
+    for(unsigned i=0;i<E13_NV_SPAN;++i)if(!nv_read(nv_slot+i,&a)||!nv_blank(&a))return false;
     unsigned slot=nv_slot;nv_slot+=E13_NV_SPAN;
     bool ok=true;uint32_t mask=__get_PRIMASK();__disable_irq();
     if(FLASH->CR&FLASH_CR_LOCK){FLASH->KEYR=0x45670123u;FLASH->KEYR=0xcdef89abu;}
@@ -89,6 +93,6 @@ static bool nv_save(const E13Config *c){
         FLASH->CR&=~(FLASH_CR_PG|FLASH_CR_EOPIE|FLASH_CR_ERRIE);FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
     }
     FLASH->CR|=FLASH_CR_LOCK;NVIC_ClearPendingIRQ(FLASH_IRQn);__set_PRIMASK(mask);
-    return ok&&nv_read13(slot,&verify)&&e13_decode(&verify,&decoded)&&!memcmp(&verify,&r,sizeof r);
+    return ok&&nv_read_span(slot,E13_NV_SPAN,verify.word)&&e13_decode(&verify,&decoded)&&!memcmp(&verify,&r,sizeof r);
 }
 #endif
