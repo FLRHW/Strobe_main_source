@@ -7,7 +7,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / "Core/Src/main.c").read_text()
 start = source.index('static __attribute__((optimize("O2"),noinline)) void work_block(')
-stop = source.index("/* Physical reverse probes", start)
+stop = source.index("/* Publish configured ACK", start)
 body = source[start:stop]
 
 harness = r'''
