@@ -1,6 +1,8 @@
 #ifndef STROBE_REQUEST_H
 #define STROBE_REQUEST_H
+#ifndef E05B_WIRE_H
 #include "strobe_wire.h"
+#endif
 enum { SR_DROP, SR_REJECT, SR_HEARTBEAT, SR_STAGE };
 typedef struct {
     uint32_t peer, last, pending, configured_id, result_boot, result_id;
