@@ -1,11 +1,12 @@
-/* E05C: isolated legacy TIM2 / ADC / physical UART DMA link experiment.
+/* E07: E05C timing/acquisition with production settings transaction logic in shadow only.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
-#include "e05b_link.h"
+#include "e07_shadow.h"
+#include "strobe_request.h"
 #include "e05c_results.h"
 #define LINK_RX_N 512u
 #include "e05b_dma.h"
@@ -35,6 +36,7 @@ typedef struct {uint32_t boundary,rising;} EdgeEvent;
 typedef struct {uint8_t type,kind,n,data[SW_MAX_PAYLOAD];} TxFrame;
 typedef struct {uint32_t head,tail,capacity;TxFrame *q;} TxQueue;
 static WorkStats work;
+static SWRequest shadow;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
 static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
@@ -393,6 +395,16 @@ static __attribute__((optimize("O2"))) void link_poll(void)
             if(!work.link_ready||work.link_report||
                !link_probe_valid(f.p,active_profile,work.rx_frames+1u))++work.rx_errors;
             else ++work.rx_frames;
+        }else if(f.type==SW_SETTINGS&&active_profile&&work.link_ready&&!work.link_report){
+            uint8_t action=sw_request(&shadow,link_boot(active_profile,0),&f);
+            if(action==SR_DROP){++work.rx_errors;continue;}
+            if(action==SR_STAGE){
+                E07Tuple t={shadow.original[0],shadow.original[1],shadow.original[2],shadow.original[3]};
+                uint32_t tuple[4]={e07_limited(t),t.f,t.v,t.c};
+                /* Shadow only: never write timer/supply/output registers. */
+                sw_request_configured(&shadow,tuple);
+            }
+            ++work.rx_frames;
         }else if(f.type==SW_LINK_MARK){
             if(link_got||!link_want||!link_marker_valid(f.p,(uint8_t)link_want,active_profile)||
                memcmp(f.p+8,link_expected_marker+8,64u)){
@@ -463,7 +475,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if((int32_t)(now-next_tele)>=0 || (int32_t)(now-next_diag)>=0) {
         uint8_t p[SW_MAX_PAYLOAD]={0};
         /* All validity bits clear, synthetic transport-only snapshots. */
-        if(due(now,&next_tele,SYNC_CLOCK/20u))offer(0u,SW_TELEMETRY,p,0,now);
+        if(due(now,&next_tele,SYNC_CLOCK/20u)){if(active_profile&&shadow.result_id)sw_request_report(&shadow,p);offer(0u,SW_TELEMETRY,p,0,now);memset(p,0,sizeof p);}
         if(due(now,&next_diag,SYNC_CLOCK))offer(0u,SW_DIAG,p,0,now);
     }
     link_poll();
@@ -476,6 +488,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
 }
 static void work_reset(const Profile *p)
 {
+    shadow=(SWRequest)SW_REQUEST_INITIAL;
     memset(&work,0,sizeof work);work.baud=p->baud;work.wave_hz=p->wave_hz;
     work.rx_hz=p->rx_hz;work.pulse_stream=p->pulse_stream;work.expect_drop=p->expect_drop;work.capture_hz=p->capture_hz;
     work.pulse_samples_min=UINT32_MAX;
@@ -828,7 +841,7 @@ int main(void)
     NVIC_SetPriority(DMA1_Channel4_IRQn,1);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=E05C_MAIN_VERSION;
+    load_test_version=6u;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
