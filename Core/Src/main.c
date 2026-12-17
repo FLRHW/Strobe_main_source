@@ -1,5 +1,5 @@
-/* E07: E05C timing/acquisition with production settings transaction logic in shadow only.
- * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
+/* E08: actual TIM2 settings application at dummy-pulse rising boundaries.
+ * PA8 dummy only; PA11 remains GPIO low. Supply and lamp control excluded. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
@@ -37,6 +37,10 @@ typedef struct {uint8_t type,kind,n,data[SW_MAX_PAYLOAD];} TxFrame;
 typedef struct {uint32_t head,tail,capacity;TxFrame *q;} TxQueue;
 static WorkStats work;
 static SWRequest shadow;
+static volatile E08Timing timing;
+static volatile E08Timing load_apply_results[NPROFILES];
+static volatile uint32_t pending_plan,staged_high,staged_low,staged_id,applied_id;
+static uint32_t required_width,required_period,initial_high,initial_low;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
 static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
@@ -128,12 +132,35 @@ void sync_tim2_irq(void)
         outen=0;LL_TIM_SetAutoReload(TIM2,low_arr);
     } else {
         rising=1;
+        /* Commit a complete staged tuple only before a new high interval.
+         * The previous low interval has already finished. No forced UPDATE. */
+        uint32_t commit=pending_plan;
+        if(commit){__DMB();high_arr=staged_high;low_arr=staged_low;}
         LL_TIM_SetAutoReload(TIM2,high_arr);
         plo=TIM3->CNT;lo=DWT->CYCCNT;
         LL_GPIO_SetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);
         hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
         outen=1;
+        if(commit){++timing.timing_changes;applied_id=staged_id;__DMB();pending_plan=0u;}
     }
+    /* Measure every actual edge against the plan which governed that interval.
+     * Period across a change belongs to the PREVIOUS rising edge's plan. */
+    if(rising){
+        if(edge.rises){
+            uint32_t d=e08_distance(hi-rise_stamp,required_period);
+            ++timing.period_checked;if(d>timing.max_period_error)timing.max_period_error=d;
+            if(d>300u)++timing.period_bad;
+        }
+        required_period=4u*(high_arr+low_arr+2u);
+        required_width=4u*(high_arr+1u);
+    }else{
+        uint32_t d=e08_distance(hi-rise_stamp,required_width);
+        ++timing.width_checked;if(d>timing.max_width_error)timing.max_width_error=d;
+        if(d>300u)++timing.width_bad;
+        if(high_arr==initial_high&&low_arr==initial_low)++timing.base_pulses;
+        else ++timing.alternate_pulses;
+    }
+    if(TIM2->ARR!=(rising?high_arr:low_arr))++timing.arr_bad;
     record_edge(rising,lo,hi,plo,phi,count,check);
     if(entry>edge.max_entry_cnt)edge.max_entry_cnt=entry;
     if(TIM2->SR&TIM_SR_UIF) {
@@ -378,9 +405,34 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
         i=stop;
     }
 }
-/* Physical reverse probes and marker ACKs; no settings or controls. */
+/* Publish configured ACK only once the timer ISR has activated the staged
+ * plan, or after confirming a metadata-only transaction leaves it unchanged. */
+static __attribute__((optimize("O2"))) void apply_service(void){
+    if(!shadow.pending || pending_plan || applied_id!=shadow.pending)return;
+    E07Tuple t={shadow.original[0],shadow.original[1],shadow.original[2],shadow.original[3]};
+    uint32_t tuple[4]={e07_limited(t),t.f,t.v,t.c};
+    SyncPlan p;
+    if(!sync_plan(t.f,tuple[0],&p)||high_arr!=p.high||low_arr!=p.low){++timing.stage_bad;return;}
+    timing.last_high=p.high;timing.last_low=p.low;timing.last_id=shadow.pending;
+    timing.applied_mask|=1u<<(shadow.pending-1u);++timing.commits;
+    sw_request_configured(&shadow,tuple);
+}
+static __attribute__((optimize("O2"))) void stage_plan(void){
+    E07Tuple t={shadow.original[0],shadow.original[1],shadow.original[2],shadow.original[3]};
+    SyncPlan p;
+    if(pending_plan||!shadow.pending||shadow.pending>4u||
+       !sync_plan(t.f,e07_limited(t),&p)){++timing.stage_bad;return;}
+    /* Metadata-only accepted requests need no new timer writes. */
+    if(applied_id&&high_arr==p.high&&low_arr==p.low){
+        applied_id=shadow.pending;apply_service();return;
+    }
+    staged_high=p.high;staged_low=p.low;staged_id=shadow.pending;
+    __DMB();pending_plan=1u;
+}
+/* Physical reverse settings fixture, bounded to the agreed test cases. */
 static __attribute__((optimize("O2"))) void link_poll(void)
 {
+    apply_service();
     uint32_t n=link_rx_available();
     if(n>64u)n=64u;
     for(uint32_t i=0;i<n;++i){
@@ -396,14 +448,14 @@ static __attribute__((optimize("O2"))) void link_poll(void)
                !link_probe_valid(f.p,active_profile,work.rx_frames+1u))++work.rx_errors;
             else ++work.rx_frames;
         }else if(f.type==SW_SETTINGS&&active_profile&&work.link_ready&&!work.link_report){
+            E07Tuple fixture;uint8_t expected[18];
+            uint32_t id=e08_case(active_profile,work.rx_frames+1u,&fixture);
+            e07_settings(expected,id,link_boot(active_profile,0),fixture);
+            if(memcmp(expected,f.p,sizeof expected)){++work.rx_errors;continue;}
+            apply_service();
             uint8_t action=sw_request(&shadow,link_boot(active_profile,0),&f);
             if(action==SR_DROP){++work.rx_errors;continue;}
-            if(action==SR_STAGE){
-                E07Tuple t={shadow.original[0],shadow.original[1],shadow.original[2],shadow.original[3]};
-                uint32_t tuple[4]={e07_limited(t),t.f,t.v,t.c};
-                /* Shadow only: never write timer/supply/output registers. */
-                sw_request_configured(&shadow,tuple);
-            }
+            if(action==SR_STAGE)stage_plan();
             ++work.rx_frames;
         }else if(f.type==SW_LINK_MARK){
             if(link_got||!link_want||!link_marker_valid(f.p,(uint8_t)link_want,active_profile)||
@@ -471,11 +523,11 @@ static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint3
 static __attribute__((optimize("O2"))) void comm_service(void)
 {
     uint32_t t=DWT->CYCCNT,now=t;
-    tx_service();
+    apply_service();tx_service();
     if((int32_t)(now-next_tele)>=0 || (int32_t)(now-next_diag)>=0) {
         uint8_t p[SW_MAX_PAYLOAD]={0};
         /* All validity bits clear, synthetic transport-only snapshots. */
-        if(due(now,&next_tele,SYNC_CLOCK/20u)){if(active_profile&&shadow.result_id)sw_request_report(&shadow,p);offer(0u,SW_TELEMETRY,p,0,now);memset(p,0,sizeof p);}
+        if(due(now,&next_tele,SYNC_CLOCK/20u)){if(active_profile&&shadow.configured_id)sw_request_report(&shadow,p);offer(0u,SW_TELEMETRY,p,0,now);memset(p,0,sizeof p);}
         if(due(now,&next_diag,SYNC_CLOCK))offer(0u,SW_DIAG,p,0,now);
     }
     link_poll();
@@ -489,6 +541,8 @@ static __attribute__((optimize("O2"))) void comm_service(void)
 static void work_reset(const Profile *p)
 {
     shadow=(SWRequest)SW_REQUEST_INITIAL;
+    timing=(E08Timing){0};pending_plan=applied_id=staged_id=staged_high=staged_low=0u;
+    required_width=required_period=0u;
     memset(&work,0,sizeof work);work.baud=p->baud;work.wave_hz=p->wave_hz;
     work.rx_hz=p->rx_hz;work.pulse_stream=p->pulse_stream;work.expect_drop=p->expect_drop;work.capture_hz=p->capture_hz;
     work.pulse_samples_min=UINT32_MAX;
@@ -664,7 +718,6 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last,uint32_t *first)
     if(LL_DMA_IsActiveFlag_HT2(DMA1)||LL_DMA_IsActiveFlag_TC2(DMA1))return S_LATE;
     return S_RUNNING;
 }
-static int near(uint32_t x,uint32_t y){return x>=y?x-y<=300u:y-x<=300u;}
 static Result run(uint32_t id)
 {
     Profile pr=profiles[id];uint32_t loaded=1u;
@@ -675,7 +728,7 @@ static Result run(uint32_t id)
     r.high_arr=p.high;r.low_arr=p.low;r.period_ticks=p.period;r.width_ticks=p.width;
     frontier=0;active_profile=id;active_adc=loaded;window_count=0;outen=0;finished=0;
     edge=(EdgeStats){.period_min=UINT32_MAX,.width_min=UINT32_MAX};
-    high_arr=p.high;low_arr=p.low;target_pulses=pr.pulses;
+    initial_high=high_arr=p.high;initial_low=low_arr=p.low;target_pulses=pr.pulses;
     work_reset(&pr);
     timer_config(&p);
     if(!uart_start(pr.baud)){r.status=S_UART;goto end;}
@@ -698,7 +751,9 @@ static Result run(uint32_t id)
         if(edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]){
             r.status=S_WORK;break;
         }
-        if(!started && (loaded?frontier>=10240u:(uint32_t)(DWT->CYCCNT-start)>=SYNC_CLOCK/50u)) {
+        if(timing.width_bad||timing.period_bad||timing.arr_bad||timing.stage_bad){r.status=S_EDGE;break;}
+        if(!started && (uint32_t)(DWT->CYCCNT-start)>SYNC_CLOCK/5u){r.status=S_TIMEOUT;break;}
+        if(!started && (!id||pending_plan) && (loaded?frontier>=10240u:(uint32_t)(DWT->CYCCNT-start)>=SYNC_CLOCK/50u)) {
             start=DWT->CYCCNT;started=1;pulse_start();
         }
         if(edge.overrun||edge.scan_count_bad){r.status=S_EDGE;break;}
@@ -726,8 +781,7 @@ end:
     for(unsigned c=0;c<3u;++c){r.min[c]=a.min[c];r.max[c]=a.max[c];r.sum[c]=a.sum[c];r.sumsq[c]=a.sumsq[c];}
     if(r.status==S_PASS) {
         if(edge.rises!=pr.pulses||edge.falls!=pr.pulses||edge.overrun||
-           !near(edge.period_min,p.period)||!near(edge.period_max,p.period)||
-           !near(edge.width_min,p.width)||!near(edge.width_max,p.width))r.status=S_EDGE;
+           !e08_timing_ok((const E08Timing *)&timing,id,pr.pulses)||pending_plan||shadow.pending)r.status=S_EDGE;
         else if(loaded&&(r.window_count!=(pr.pulses*2u<NWIN?pr.pulses*2u:NWIN)||
                   r.windows_complete!=r.window_count||r.windows_lost))r.status=S_WINDOW;
         else if(loaded&&(r.measured_hz<SYNC_RATE-5000u||r.measured_hz>SYNC_RATE+5000u))r.status=S_RATE;
@@ -748,7 +802,7 @@ end:
            work.sent[3]!=work.capture_chunks||((work.capture_pairs!=0u)!=(pr.capture_hz!=0u)))r.status=S_CAPTURE;
         if(!work.rx_frames||link_rx_failed()||!work.link_ready||!work.link_report||work.link_probes!=work.rx_frames)r.status=S_RX;
     }
-    load_work_results[id]=work;
+    load_work_results[id]=work;load_apply_results[id]=timing;
     return r;
 }
 /* Startup presence exchange and a fixed-115200 post-test stop-and-wait stream.
@@ -792,7 +846,7 @@ static void send_results(void){
     const DumpSegment segments[]={
         {0,sizeof meta,(const volatile uint8_t *)meta},
         DSEG(results,load_test_results),DSEG(work,load_work_results),
-        DSEG(windows,load_test_windows),DSEG(anchor,tele_example_anchor),DSEG(example,tele_example)
+        DSEG(windows,load_test_windows),DSEG(anchor,tele_example_anchor),DSEG(example,tele_example),DSEG(apply,load_apply_results)
     };
     const unsigned ns=sizeof segments/sizeof segments[0];
     uint32_t hash=LINK_HASH_INIT;uint8_t p[DUMP_PAYLOAD];
@@ -841,7 +895,7 @@ int main(void)
     NVIC_SetPriority(DMA1_Channel4_IRQn,1);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=6u;
+    load_test_version=E08_MAIN_VERSION;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
