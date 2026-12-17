@@ -1,10 +1,10 @@
-/* E11: physical PA11 pulse output, logic-only bench; no supply control. */
+/* E12: measurement-only calibration and persistence; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
-#include "e11_live.h"
+#include "e12_live.h"
 #include "e11_nv.h"
 #include "e09_live.h"
 #include "strobe_request.h"
@@ -32,7 +32,7 @@ static E10Clock clock_ms;
 static uint32_t fault,link_epoch,stop_target,history_ready,raw_blocks,raw_serial;
 static uint32_t raw_mean[3],raw_minmax[3],last_raw_n,raw_valid,rx_total_errors;
 static uint32_t last_ms,metrics_id;
-static volatile uint32_t period_valid,width_ticks_last,period_ticks_last;
+static volatile uint32_t width_ticks_last,period_ticks_last;
 static uint32_t pulse_ms,cal_pending,cal_wait,cal_id,cal_mask,cal_ref,cal_serial;
 static uint8_t cal_result[64];
 static E11Config nv={.cap=SW_CAP_DEFAULT},nv_next;
@@ -43,12 +43,10 @@ static volatile uint32_t pin_hi_seen,pin_lo_seen,pin_bad;
 static void clear_preview(void){zero_mask=preview_mask=preview_id=0;}
 
 static void inhibit(uint32_t target);
-static void pulse_start(void);
 static void stop_timers(void);
-static volatile uint32_t stop_requested;
+
 static uint32_t last_request;
 static volatile uint32_t pending_plan,staged_high,staged_low,staged_id,applied_id;
-static uint32_t required_width,required_period;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
 static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
@@ -69,103 +67,17 @@ void load_tx_irq(void);
 typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 static volatile uint16_t dma[SYNC_WORDS];
 static uint16_t mirror[SYNC_MIRROR][3];
-static volatile uint32_t frontier,active_adc;
-static volatile uint32_t outen,finished,high_arr,low_arr;
-static volatile uint32_t rise_stamp;
+static volatile uint32_t frontier;
+static volatile uint32_t finished,high_arr,low_arr;
 static volatile EdgeStats edge;
 static void lamp_low(void){LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);}
 static void dummy_low(void){LL_GPIO_ResetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);}
-static inline void ext(uint32_t x,volatile uint32_t *lo,volatile uint32_t *hi)
-{
-    if(x<*lo)*lo=x;
-    if(x>*hi)*hi=x;
-}
-static __attribute__((optimize("O2"),noinline))
-void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
-                 uint32_t phi,uint16_t count,uint32_t check)
-{
-    uint32_t dt=thi-tlo;
-    if(dt>edge.max_write_bracket) edge.max_write_bracket=dt;
-    if(rising) {
-        
-        rise_stamp=thi;++edge.rises;
-    } else {
-        ext(thi-rise_stamp,&edge.width_min,&edge.width_max);++edge.falls;
-    }
-    uint32_t clear=sync_phase_clear(plo,phi,check) && dt<200u;
-    uint32_t span=(phi+SYNC_PERIOD-plo)%SYNC_PERIOD;
-    if(span>edge.phase_bracket_max)edge.phase_bracket_max=span;
-    if(clear){++edge.phase_clear;++edge.phase_bins[plo/30u];}
-    else ++edge.phase_ambiguous;
-    if(active_adc) {
-        uint32_t f=frontier;
-        uint32_t n=sync_extend(f,count);
-        if(n-f>SYNC_RING+1u || (!history_ready&&n<3u)) {++edge.scan_count_bad;return;}
-        uint32_t h=edge_head;
-        if(h-edge_tail>=E04_EDGE_CAP){++edge_overflow;return;}
-        edge_queue[h&(E04_EDGE_CAP-1u)]=(EdgeEvent){e04_edge_boundary(n,rising),rising};
-        __DMB();edge_head=h+1u;
-        if(h+1u-edge_tail>edge_peak)edge_peak=h+1u-edge_tail;
-
-    }
-}
-/* Preserve E10 validated branch ordering and ARR arithmetic. PA11 now drives the physical enable. */
+/* E12 measurement-only image: TIM2 cannot start; even an unexpected IRQ
+ * drives the output low. The validated E11 pulse generator remains in E11. */
 void sync_tim2_irq(void)
 {
-    uint32_t start=DWT->CYCCNT,entry=TIM2->CNT;
-    uint32_t rising,lo,hi,plo,phi,check;
-    uint16_t count;
     LL_TIM_ClearFlag_UPDATE(TIM2);
-    if(!outen&&stop_requested){TIM2->CR1=0;finished=1;return;}
-    if(outen) {
-        rising=0;
-        plo=TIM3->CNT;lo=DWT->CYCCNT;
-        LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
-        hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
-        outen=0;LL_TIM_SetAutoReload(TIM2,low_arr);
-    } else {
-        rising=1;
-        /* Commit a complete staged tuple only before a new high interval.
-         * The previous low interval has already finished. No forced UPDATE. */
-        uint32_t commit=pending_plan;
-        if(commit){__DMB();high_arr=staged_high;low_arr=staged_low;}
-        LL_TIM_SetAutoReload(TIM2,high_arr);
-        plo=TIM3->CNT;lo=DWT->CYCCNT;
-        LL_GPIO_SetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
-        hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
-        outen=1;
-        if(commit){++timing.changes;applied_id=staged_id;__DMB();pending_plan=0u;}
-    }
-    /* Measure every actual edge against the plan which governed that interval.
-     * Period across a change belongs to the PREVIOUS rising edge's plan. */
-    if(rising){
-        if(period_valid){
-            period_ticks_last=hi-rise_stamp;ext(period_ticks_last,&edge.period_min,&edge.period_max);
-            uint32_t d=e08_distance(period_ticks_last,required_period);
-            ++timing.period_checked;if(d>timing.max_period_error)timing.max_period_error=d;
-            if(d>300u)++timing.period_bad;
-        }
-        period_valid=1;required_period=4u*(high_arr+low_arr+2u);
-        required_width=4u*(high_arr+1u);
-    }else{
-        width_ticks_last=hi-rise_stamp;
-        uint32_t d=e08_distance(width_ticks_last,required_width);
-        ++timing.width_checked;if(d>timing.max_width_error)timing.max_width_error=d;
-        if(d>300u)++timing.width_bad;
-
-    }
-    if(TIM2->ARR!=(rising?high_arr:low_arr))++timing.arr_bad;
-    record_edge(rising,lo,hi,plo,phi,count,check);
-    if((GPIOA->IDR&LAMP_EN_Pin)!=0){if(rising)++pin_hi_seen;else ++pin_bad;}
-    else {if(!rising)++pin_lo_seen;else ++pin_bad;}
-    if(entry>edge.max_entry_cnt)edge.max_entry_cnt=entry;
-    if(TIM2->SR&TIM_SR_UIF) {
-        ++edge.overrun;TIM2->CR1=0;lamp_low();dummy_low();finished=1;
-    } else if(!rising && stop_requested) {
-        TIM2->CR1=0;finished=1;
-    }
-    uint32_t cycles=DWT->CYCCNT-start;
-    if(cycles>edge.max_isr_cycles)edge.max_isr_cycles=cycles;
+    TIM2->DIER=0;TIM2->CR1=0;lamp_low();dummy_low();finished=1;
 }
 
 /* Physical USART1 PB6/PB7, USART2 untouched, test-only traffic.
@@ -446,11 +358,11 @@ static void settings_receive(SWFrame *f){
     }
     ++timing.stage_bad;
 }
-/* No new rising edge after inhibit; high interval ends at its natural falling edge. */
+/* E12 has no high interval; inhibit immediately. */
 static void inhibit(uint32_t target){
     stop_target=target;uint32_t mask=__get_PRIMASK();__disable_irq();
-    stop_requested=1;
-    if(!outen){TIM2->CR1=0;finished=1;}
+    lamp_low();
+    TIM2->CR1=0;finished=1;
     ctl.state=E10_STOPPING;
     __set_PRIMASK(mask);
 }
@@ -506,9 +418,8 @@ static void control_receive(const SWFrame *f){
     if(!e10_after(id,ctl.last_cmd))return;
     uint32_t status=E10_DENIED;
     if(op==E10_ARM){
-        if(e05_zero(p+20,44)&&history_ready&&!cal_wait&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending)){
-            ctl.state=E10_ARMED;clear_preview();status=E10_OK;
-        }
+        /* Never grant ARM in this measurement-only build. */
+        status=E10_DENIED;
     }else if(op==E10_DISARM){
         if(e05_zero(p+16,48)){inhibit(E10_INHIBITED);status=E10_OK;}
     }else if(op==E10_CAL_CAPTURE){
@@ -531,7 +442,7 @@ static void control_receive(const SWFrame *f){
             nv_next=nv;
             if(op==E11_CAL_SAVE&&arg&&(arg&~E11_CAL_MASK)==0&&(preview_mask&arg)==arg&&token==preview_id){
                 for(unsigned i=0;i<2;++i)if(arg&(1u<<(2*i)))nv_next.fit[i]=candidate[i];
-                nv_next.mask|=arg;status=E10_OK;
+                nv_next.mask|=arg;nv_next.cap=shadow.configured[3];status=E10_OK;
             }else if(op==E11_CAP_SAVE&&token==0&&arg==shadow.configured[3]&&sw_cap_valid(arg)){
                 nv_next.cap=arg;status=E10_OK;
             }
@@ -619,7 +530,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(ctl.peer&&DWT->CYCCNT-last_request>SYNC_CLOCK/2u)lose_peer();
     if(due(now,&next_tele,SYNC_CLOCK/20u)){
         uint8_t p[110]={0};if(shadow.configured_id||shadow.pending)sw_request_report(&shadow,p);
-        p[22]=ctl.state==E10_RUNNING||ctl.state==E10_ARMED||ctl.state==E10_STOPPING?2u:3u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
+        p[22]=3u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
         uint16_t valid=0;
         if(raw_valid&&(scale_mask&1u)){
             valid|=1u;sw_put32(p+52,scaled[0]);sw_put32(p+36,raw_ms);
@@ -701,13 +612,6 @@ static void timer_config(const SyncPlan *p)
     TIM4->PSC=0;TIM4->ARR=65535u;TIM4->EGR=TIM_EGR_UG;TIM4->SR=0;
     TIM4->SMCR=LL_TIM_TS_ITR2|TIM_SMCR_SMS_0|TIM_SMCR_SMS_1|TIM_SMCR_SMS_2;
     TIM4->CR1=TIM_CR1_CEN;
-}
-static void pulse_start(void)
-{
-    NVIC_ClearPendingIRQ(TIM2_IRQn);
-    TIM2->DIER=TIM_DIER_UIE;
-    NVIC_EnableIRQ(TIM2_IRQn);
-    TIM2->CR1=TIM_CR1_CEN;
 }
 static void stop_timers(void)
 {
@@ -795,7 +699,7 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
 static void run(void){
     Stats a={.min={4095,4095,4095}};SyncPlan p;
     if(!sync_plan(100u,20u,&p)){fault=S_PLAN;return;}
-    high_arr=p.high;low_arr=p.low;active_adc=1;work_reset();timer_config(&p);
+    high_arr=p.high;low_arr=p.low;work_reset();timer_config(&p);
     edge.period_min=edge.width_min=UINT32_MAX;
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
@@ -806,15 +710,15 @@ static void run(void){
         if(!fault){
             run_stats.status=block(&run_stats,&a,&last);
             if(run_stats.status!=S_RUNNING)fault=run_stats.status;
-            else if(pin_bad||((ctl.state==E10_WAIT||ctl.state==E10_INHIBITED)&&(GPIOA->IDR&LAMP_EN_Pin)))fault=S_PIN;
+            else if(pin_bad||(GPIOA->IDR&LAMP_EN_Pin)||ctl.state==E10_ARMED||ctl.state==E10_RUNNING)fault=S_PIN;
             else if(tx_irq_errors||work.packet_bad)fault=S_UART;
             else if(work.capture_bad||edge_overflow||work.edge_order_bad||work.dropped[0]||work.dropped[1]||work.dropped[2]||work.dropped[3])fault=S_WORK;
             else if(timing.width_bad||timing.period_bad||timing.arr_bad||timing.stage_bad||edge.overrun||edge.scan_count_bad)fault=S_EDGE;
-            if(fault){stop_timers();(void)adc_stop();ctl.state=E10_FAULT;pending_plan=0;active_adc=0;raw_valid=0;scale_mask=0;}
+            if(fault){stop_timers();(void)adc_stop();ctl.state=E10_FAULT;pending_plan=0;raw_valid=0;scale_mask=0;}
         }
         comm_service();
         if(save_pending&&!fault){
-            stop_timers();active_adc=0;raw_valid=0;scale_mask=0;
+            stop_timers();raw_valid=0;scale_mask=0;
             bool ok=adc_stop()&&nv_save(&nv_next);
             if(ok)nv=nv_next;
             save_result=ok?1u:2u;
@@ -838,12 +742,7 @@ static void run(void){
                 high_arr=staged_high;low_arr=staged_low;applied_id=staged_id;pending_plan=0;apply_service();
             }
         }
-        if(!fault&&ctl.state==E10_ARMED){
-            /* Same initial TIM2 setup as E09; no force-update during RUNNING. */
-            TIM2->CR1=0;TIM2->ARR=low_arr;TIM2->CNT=low_arr;TIM2->SR=0;
-            stop_requested=finished=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
-            ctl.state=E10_RUNNING;++timing.changes;pulse_start();
-        }
+        lamp_low();
     }
 }
 int main(void)
