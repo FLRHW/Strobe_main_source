@@ -17,6 +17,8 @@ harness = r'''
 #include <string.h>
 #include "e03_sync.h"
 #include "e04_load.h"
+#include "e10_live.h"
+static E10Control ctl={.peer=1};
 
 #define __DMB() ((void)0)
 typedef struct {uint32_t boundary,rising;} EdgeEvent;
@@ -47,11 +49,11 @@ static void pulse_finish(void){
 }
 ''' + body + r'''
 static void reference(uint32_t base){
-    for(uint32_t i=base;i<base+SYNC_HALF;++i){
+    for(uint32_t i=base;i!=base+SYNC_HALF;++i){
         while(edge_tail!=edge_head){
             EdgeEvent e=edge_queue[edge_tail&(E04_EDGE_CAP-1u)];
-            if(e.boundary>i)break;
-            if(e.boundary<i)++work.edge_order_bad;
+            if(e10_after(e.boundary,i))break;
+            if(e10_before(e.boundary,i))++work.edge_order_bad;
             if(e.rising){
                 if(pulse_active)++work.edge_order_bad;
                 pulse_first_scan=e.boundary;pulse_product_start=work.sum_raw_product;
@@ -77,36 +79,38 @@ static void reference(uint32_t base){
 /* Compare exact emitted waveform indices/values, pulse records, ordering
  * and 64-bit sums, including aligned/wrapped halves, edge on a block
  * boundary, full-scale products, and 32-bit queue index rollover. */
-static void run(uint32_t step,uint32_t offset,int fast){
+static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
     static const uint32_t boundaries[]={3,5,25,27,256,512,515,1024,1025,1536,1600,1602,1700,3000};
     edge_head=edge_tail=UINT32_MAX-7u;
     for(unsigned i=0;i<sizeof boundaries/sizeof boundaries[0];++i){
-        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset,(i&1u)==0u};
+        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u};
         ++edge_head;
     }
-    pulse_active=next_wave=logn=0;wave_step=step;
+    pulse_active=logn=0;next_wave=origin;wave_step=step;
     memset(&pulse,0,sizeof pulse);memset(&work,0,sizeof work);
     for(uint32_t base=0;base<4096;base+=SYNC_HALF){
         for(uint32_t k=0;k<SYNC_HALF;++k){
             uint32_t i=base+k;
-            uint16_t *v=mirror[i&(SYNC_MIRROR-1u)];
+            uint16_t *v=mirror[(i+origin)&(SYNC_MIRROR-1u)];
             v[0]=(uint16_t)((i*97u+offset*31u)&4095u);
             v[1]=(i>=1024u&&i<1536u)?4095u:(uint16_t)((i*263u+offset*7u)&4095u);
             v[2]=(i>=1024u&&i<1536u)?4095u:(uint16_t)((i*73u+offset*23u)&4095u);
         }
-        if(fast)work_block(base);else reference(base);
+        if(fast)work_block(base+origin);else reference(base+origin);
     }
     assert(!pulse_active && edge_head==edge_tail && !work.edge_order_bad);
 }
 int main(void){
     const uint32_t steps[]={0,25,50,1000,7};
+    for(unsigned wrap=0;wrap<2;++wrap){
+    uint32_t origin=wrap?UINT32_MAX-2047u:0u;
     for(unsigned s=0;s<sizeof steps/sizeof steps[0];++s){
         for(uint32_t off=0;off<256;off+=7){
-            run(steps[s],off,0);
+            run(steps[s],off,0,origin);
             uint32_t n=logn,nw=next_wave;
             uint64_t c=work.sum_current,p=work.sum_raw_product;
             memcpy(expected,logbuf,n*sizeof(Log));
-            run(steps[s],off,1);
+            run(steps[s],off,1,origin);
             assert(n==logn&&nw==next_wave&&c==work.sum_current&&p==work.sum_raw_product);
             for(uint32_t i=0;i<n;++i){
                 const Log *a=&expected[i],*b=&logbuf[i];
@@ -117,7 +121,8 @@ int main(void){
             }
         }
     }
-    puts("E04B actual work_block replay matches E04 sample loop");
+    }
+    puts("E10 actual work_block replay matches per-scan reference, including scan index rollover");
     return 0;
 }
 '''
