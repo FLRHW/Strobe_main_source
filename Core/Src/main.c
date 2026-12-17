@@ -1,4 +1,4 @@
-/* E05B: isolated legacy TIM2 / ADC / physical UART DMA link experiment.
+/* E05C: isolated legacy TIM2 / ADC / physical UART DMA link experiment.
  * PA8 dummy output only; PA11 stays GPIO low. No production app invocation. */
 #include "main.h"
 #include "e03_sync.h"
@@ -6,8 +6,10 @@
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
 #include "e05b_link.h"
+#include "e05c_results.h"
 #define LINK_RX_N 512u
 #include "e05b_dma.h"
+#include "e05c_transport.h"
 #pragma GCC pop_options
 
 void SystemClock_Config(void);
@@ -26,50 +28,17 @@ static const Profile profiles[]={
     {50u,800000u,3u,1000000u,10000u,100u,1u,0u,2u}
 };
 #define NPROFILES (sizeof profiles/sizeof profiles[0])
-#define NWIN 8u
+#define NWIN E05C_WINDOWS
+#define WAVE_QCAP 16u
 #define S_TIMEOUT_TICKS (SYNC_CLOCK/5u)
-typedef struct {
-    uint32_t rises,falls,period_min,period_max,width_min,width_max;
-    uint32_t max_isr_cycles,max_entry_cnt,max_write_bracket;
-    uint32_t overrun,phase_clear,phase_ambiguous,scan_count_bad;
-    uint32_t phase_bracket_max,phase_bins[10];
-} EdgeStats;
-typedef struct {
-    uint32_t rising,ordinal,t_lo,t_hi,phase_lo,phase_hi,phase_check;
-    uint32_t trigger_count,base_scan,phase_clear,complete;
-    uint16_t sample[SYNC_WINDOW][3];
-} Window;
-typedef struct {
-    uint32_t status,adc_on,chz,us,pulses,high_arr,low_arr,period_ticks,width_ticks;
-    uint32_t scans,measured_hz,max_block_cycles,max_process_cycles,max_trigger_lead;
-    uint32_t max_dma_lag,window_count,windows_complete,windows_lost;
-    uint32_t min[3],max[3];
-    uint64_t sum[3],sumsq[3];
-    EdgeStats edges;
-} Result;
-typedef struct {
-    uint32_t baud,wave_hz,rx_hz,pulse_stream,expect_drop,elapsed_ticks;
-    uint32_t pulses_measured,pulses_empty,pulse_samples_min,pulse_samples_max,pulse_samples_total;
-    uint32_t edge_queue_peak,edge_queue_overflow,edge_order_bad;
-    uint32_t wave_samples,pulse_records,wave_samples_drop;
-    uint32_t offered[4],queued[4],dropped[4],sent[4],tx_bytes,tx_bytes_active;
-    uint32_t high_peak,wave_peak,tx_irq_count,tx_errors,drain_ticks;
-    uint32_t rx_frames,rx_errors,rx_gaps,schedule_missed,max_comm_cycles;
-    uint32_t max_load_cycles,phase_ambiguous;
-    uint64_t sum_current,sum_raw_product;
-    uint32_t last_pulse_samples,last_ipeak,last_bus_first,last_bus_last,last_bus_min,last_col_peak;
-    uint32_t capture_hz,capture_requested,capture_pairs,capture_skipped,capture_edges;
-    uint32_t capture_samples,capture_chunks,capture_bad,cap_peak,packet_bad;
-    uint32_t link_hash,link_ready,link_report,link_remote_status,link_remote_errors,link_probes;
-    uint32_t link_rx_peak,link_dma_bad,link_hw_bad,link_overruns,link_snap_bad,link_ack_timeout;
-} WorkStats;
 typedef struct {uint32_t boundary,rising;} EdgeEvent;
 typedef struct {uint8_t type,kind,n,data[SW_MAX_PAYLOAD];} TxFrame;
-typedef struct {uint32_t head,tail;TxFrame q[E04_QCAP];} TxQueue;
+typedef struct {uint32_t head,tail,capacity;TxFrame *q;} TxQueue;
 static WorkStats work;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
-static TxQueue tx_high,tx_wave,tx_cap;
+static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
+static TxQueue tx_high={0,0,E04_QCAP,high_store},tx_wave={0,0,WAVE_QCAP,wave_store},tx_cap={0,0,E04_QCAP,cap_store};
 static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYLOAD];
 static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
 static uint32_t wave_since,pulse_since;
@@ -89,6 +58,7 @@ volatile uint32_t tele_example_anchor[2];
 void load_tx_irq(void);
 typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 volatile uint32_t load_test_version,load_test_done,load_test_fatal,load_test_index;
+volatile uint32_t load_sync_attempts,load_sync_ok,load_dump_status,load_dump_bytes;
 volatile Result load_test_results[NPROFILES];
 volatile WorkStats load_work_results[NPROFILES];
 volatile Window load_test_windows[NPROFILES][NWIN];
@@ -231,24 +201,20 @@ static __attribute__((optimize("O2"))) void tx_service(void)
         ++work.sent[tx_kind];work.tx_bytes+=tx_len;transmitting=0;
     }
     /* A capture pair is bursty; pace at most one 126-byte capture
-       frame per 10 ms, below the feasible 1 Mbaud spare capacity. */
+       frame per 15 ms, smoothing capture bursts within 1 Mbaud capacity. */
     uint32_t now=DWT->CYCCNT;
     TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:
         tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0?&tx_cap:&tx_wave;
     if(q->head==q->tail)return;
-    TxFrame *f=&q->q[q->tail&(E04_QCAP-1u)];
+    TxFrame *f=&q->q[q->tail&(q->capacity-1u)];
     tx_kind=f->kind;
     /* Sequence and envelope uptime assigned in actual transmission order. */
     tx_len=sw_encode(f->type,(uint16_t)tx_seq++,(now-work_start)/150000u,
                      link_boot(active_profile,0),f->data,tx_buffer);
     if(!tx_len){++tx_irq_errors;return;}
-    SWFrame check;
-    if(sw_decode(tx_buffer,(uint8_t)(tx_len-1u),&check)!=SW_OK||
-       check.type!=f->type||memcmp(check.p,f->data,sw_len(f->type))){
-        ++work.packet_bad;return;
-    }
+    /* Receiver independently validates CRC, sequence, lengths and ordered digest. */
     work.link_hash=link_hash(work.link_hash,f->type,f->data);
-    if(q==&tx_cap)cap_next_tx=now+SYNC_CLOCK/100u;
+    if(q==&tx_cap)cap_next_tx=now+3u*SYNC_CLOCK/200u;
     ++q->tail;
     tx_dma_done=0;LL_DMA_ClearFlag_GI3(DMA1);LL_USART_ClearFlag_TC(USART1);
     LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)tx_buffer,
@@ -261,11 +227,11 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
     ++work.offered[kind];
     TxQueue *q=kind==2u?&tx_wave:kind==3u?&tx_cap:&tx_high;
     uint32_t used=q->head-q->tail;
-    if(used>=E04_QCAP) {
+    if(used>=q->capacity) {
         ++work.dropped[kind];if(kind==2u)work.wave_samples_drop+=n;
         return;
     }
-    TxFrame *f=&q->q[q->head&(E04_QCAP-1u)];
+    TxFrame *f=&q->q[q->head&(q->capacity-1u)];
     (void)now;
     f->kind=(uint8_t)kind;f->n=(uint8_t)n;f->type=type;
     if(kind&&!e05_payload_valid(type,p)){++work.packet_bad;return;}
@@ -772,6 +738,73 @@ end:
     load_work_results[id]=work;
     return r;
 }
+/* Startup presence exchange and a fixed-115200 post-test stop-and-wait stream.
+ * Independent of timed-profile counters, DMA queue and sequence numbering. */
+static int diag_exchange(const uint8_t *p,uint32_t reply,uint32_t off,uint32_t hash,
+                         uint32_t limit,uint32_t count_sync){
+    uint32_t start=DWT->CYCCNT;
+    do{
+        SWParser dp={0};
+        if(count_sync)++load_sync_attempts;
+        uint32_t t=DWT->CYCCNT;
+        if(!diag_tx(p,DUMP_FORWARD))return 0;
+        while((uint32_t)(DWT->CYCCNT-t)<SYNC_CLOCK/3u){
+            uint32_t n=link_rx_available();
+            if(link_rx_dma_bad||link_rx_overruns||link_rx_snap_bad)return 0;
+            while(n--){
+                SWFrame f;
+                if(sw_byte(&dp,link_rx_byte(),(uint16_t)((DWT->CYCCNT-t)/150000u),&f)==SW_OK&&
+                   dump_simple(&f,DUMP_REVERSE,reply,off,0,hash))return 1;
+            }
+        }
+    }while((uint32_t)(DWT->CYCCNT-start)<limit);
+    return 0;
+}
+static int startup_sync(void){
+    uint8_t p[DUMP_PAYLOAD];
+    if(!uart_start(115200u))return 0;
+    dump_packet(p,D_SYNC,0,0,0);
+    int ok=diag_exchange(p,D_SYNC_ACK,0,0,15u*SYNC_CLOCK,1u);
+    uart_stop();load_sync_ok=(uint32_t)ok;
+    return ok;
+}
+typedef struct {uint32_t off,n;const volatile uint8_t *p;} DumpSegment;
+static uint8_t dump_at(const DumpSegment *s,unsigned n,uint32_t off){
+    for(unsigned i=0;i<n;++i)if(off>=s[i].off&&off-s[i].off<s[i].n)return s[i].p[off-s[i].off];
+    return 0; /* canonical alignment padding */
+}
+#define DSEG(field,var) {offsetof(MainDump,field),sizeof(var),(const volatile uint8_t *)&(var)}
+static void send_results(void){
+    uint32_t meta[6]={load_test_version,load_test_done,load_test_fatal,load_test_index,load_sync_attempts,load_sync_ok};
+    const DumpSegment segments[]={
+        {0,sizeof meta,(const volatile uint8_t *)meta},
+        DSEG(results,load_test_results),DSEG(work,load_work_results),
+        DSEG(windows,load_test_windows),DSEG(anchor,tele_example_anchor),DSEG(example,tele_example)
+    };
+    const unsigned ns=sizeof segments/sizeof segments[0];
+    uint32_t hash=LINK_HASH_INIT;uint8_t p[DUMP_PAYLOAD];
+    load_dump_status=1;
+    for(uint32_t k=0;k<sizeof(MainDump);++k)hash=dump_hash_step(hash,dump_at(segments,ns,k));
+    if(!uart_start(115200u))goto fail;
+    /* The peer may still be waiting for a failed active profile at 1 Mbaud.
+       Retry for longer than its 10 s profile timeout, then send only on ACK. */
+    dump_packet(p,D_START,0,sizeof(MainDump),hash);
+    if(!diag_exchange(p,D_ACK,0,hash,20u*SYNC_CLOCK,0))goto fail;
+    for(uint32_t off=0;off<sizeof(MainDump);){
+        uint32_t n=sizeof(MainDump)-off;if(n>DUMP_CHUNK)n=DUMP_CHUNK;
+        dump_packet(p,D_DATA,off,n,hash);
+        for(uint32_t k=0;k<n;++k)p[20+k]=dump_at(segments,ns,off+k);
+        if(!diag_exchange(p,D_ACK,off+n,hash,2u*SYNC_CLOCK,0))goto fail;
+        off+=n;load_dump_bytes=off;
+    }
+    dump_packet(p,D_END,sizeof(MainDump),0,hash);
+    if(!diag_exchange(p,D_DONE,sizeof(MainDump),hash,2u*SYNC_CLOCK,0))goto fail;
+    uart_stop();load_dump_status=2;return;
+fail:
+    uart_stop();load_dump_status=3;
+}
+#undef DSEG
+
 int main(void)
 {
     LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOA);
@@ -795,7 +828,7 @@ int main(void)
     NVIC_SetPriority(DMA1_Channel4_IRQn,1);
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT=0;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
-    load_test_version=4;
+    load_test_version=E05C_MAIN_VERSION;
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){load_test_fatal=S_INIT;goto done;}
@@ -804,6 +837,7 @@ int main(void)
     while(LL_ADC_IsCalibrationOnGoing(ADC2))
         if((uint32_t)(DWT->CYCCNT-t)>S_TIMEOUT_TICKS){load_test_fatal=S_INIT;goto done;}
     LL_mDelay(1);
+    if(!startup_sync()){load_test_fatal=S_LINK;goto done;}
     for(uint32_t i=0;i<NPROFILES;++i){
         load_test_index=i;load_test_results[i]=run(i);
         if(load_test_results[i].status!=S_PASS){load_test_fatal=load_test_results[i].status;break;}
@@ -812,6 +846,7 @@ int main(void)
     }
 done:
     stop_timers();uart_stop();load_test_done=1;
+    send_results();
     while(1){lamp_low();dummy_low();}
 }
 
