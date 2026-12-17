@@ -1,11 +1,11 @@
-/* E12: measurement-only calibration and persistence; no supply control. */
+/* E13: multipoint measurement-only calibration and persistence; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
-#include "e12_live.h"
-#include "e11_nv.h"
+#include "e13_live.h"
+#include "e13_nv.h"
 #include "e09_live.h"
 #include "strobe_request.h"
 #define LINK_RX_N 512u
@@ -35,12 +35,13 @@ static uint32_t last_ms,metrics_id;
 static volatile uint32_t width_ticks_last,period_ticks_last;
 static uint32_t pulse_ms,cal_pending,cal_wait,cal_id,cal_mask,cal_ref,cal_serial;
 static uint8_t cal_result[64];
-static E11Config nv={.cap=SW_CAP_DEFAULT},nv_next;
-static E11Fit candidate[2];
+static E13Config nv={.cap=SW_CAP_DEFAULT},nv_next;
+static E13Fit candidate[2];
+static uint32_t fit_turn;
 static uint32_t zero_mask,preview_mask,preview_id,save_pending,save_result,nv_serial;
 static uint32_t raw_ms,scale_mask,scaled[2];
 static volatile uint32_t pin_hi_seen,pin_lo_seen,pin_bad;
-static void clear_preview(void){zero_mask=preview_mask=preview_id=0;}
+static void clear_preview(void){zero_mask=preview_mask=preview_id=0;memset(candidate,0,sizeof candidate);}
 
 static void inhibit(uint32_t target);
 static void stop_timers(void);
@@ -72,7 +73,7 @@ static volatile uint32_t finished,high_arr,low_arr;
 static volatile EdgeStats edge;
 static void lamp_low(void){LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);}
 static void dummy_low(void){LL_GPIO_ResetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);}
-/* E12 measurement-only image: TIM2 cannot start; even an unexpected IRQ
+/* E13 measurement-only image: TIM2 cannot start; even an unexpected IRQ
  * drives the output low. The validated E11 pulse generator remains in E11. */
 void sync_tim2_irq(void)
 {
@@ -358,7 +359,7 @@ static void settings_receive(SWFrame *f){
     }
     ++timing.stage_bad;
 }
-/* E12 has no high interval; inhibit immediately. */
+/* E13 has no high interval; inhibit immediately. */
 static void inhibit(uint32_t target){
     stop_target=target;uint32_t mask=__get_PRIMASK();__disable_irq();
     lamp_low();
@@ -381,13 +382,10 @@ static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
             uint32_t bit=1u<<(2*i),c=2*i;
             if(!(mask&bit))continue;
             preview_mask&=~bit;
-            if(!ref)zero_mask&=~bit;
+            if(!ref){zero_mask&=~bit;memset(&candidate[i],0,sizeof candidate[i]);}
             if(!e11_capture_valid(raw_mean[c],raw_minmax[c],ref))continue;
-            if(!ref){candidate[i].zero=raw_mean[c];zero_mask|=bit;}
-            else if(zero_mask&bit){
-                candidate[i].high=raw_mean[c];candidate[i].ref=ref;
-                if(e11_fit_valid(candidate[i]))preview_mask|=bit;
-            }
+            if(!ref){if(e13_add(&candidate[i],raw_mean[c],0))zero_mask|=bit;}
+            else if((zero_mask&bit)&&e13_add(&candidate[i],raw_mean[c],ref))preview_mask|=bit;
         }
         preview_id=id;
         sw_put32(cal_result+52,zero_mask);sw_put32(cal_result+56,preview_mask);sw_put32(cal_result+60,preview_id);
@@ -438,7 +436,7 @@ static void control_receive(const SWFrame *f){
         status=E10_INVALID;
         if(ctl.state!=E10_INHIBITED||cal_wait||shadow.pending||!shadow.configured_id)status=E10_DENIED;
         else if(e05_zero(p+24,40)&&op==E11_CAP_SAVE&&token==0&&arg==shadow.configured[3]&&arg==nv.cap&&nv.generation){status=E10_OK;save_result=1;}
-        else if(e05_zero(p+24,40)&&nv_slot<E11_NV_SLOTS&&nv.generation<UINT32_MAX){
+        else if(e05_zero(p+24,40)&&nv_slot+E13_NV_SPAN<=E11_NV_SLOTS&&nv.generation<UINT32_MAX){
             nv_next=nv;
             if(op==E11_CAL_SAVE&&arg&&(arg&~E11_CAL_MASK)==0&&(preview_mask&arg)==arg&&token==preview_id){
                 for(unsigned i=0;i<2;++i)if(arg&(1u<<(2*i)))nv_next.fit[i]=candidate[i];
@@ -501,9 +499,28 @@ static void nv_packet(uint32_t now){
 }
 static void cal_info_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E11_CAL_INFO,ctl.peer,nv.generation);
-    const uint32_t words[]={nv.mask,nv.cap,nv.fit[0].zero,nv.fit[0].high,nv.fit[0].ref,
-        nv.fit[1].zero,nv.fit[1].high,nv.fit[1].ref,pin_hi_seen,pin_lo_seen,pin_bad,raw_serial};
+    /* Endpoint summary for diagnostics, not the multipoint gain. */
+    E13Fit *b=&nv.fit[0],*c=&nv.fit[1];
+    const uint32_t words[]={nv.mask,nv.cap,b->p[0].raw,b->p[b->n?b->n-1u:0].raw,b->p[b->n?b->n-1u:0].mv,
+        c->p[0].raw,c->p[c->n?c->n-1u:0].raw,c->p[c->n?c->n-1u:0].mv,pin_hi_seen,pin_lo_seen,pin_bad,raw_serial};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
+/* One report per diagnostic interval, round-robin, so no burst
+ * of four extra frames can exhaust the existing high-priority queue.
+ * Flags: channel bit 1/4, candidate bit 8, mathematically valid bit 16.
+ * id is flash generation for stored points, preview token for candidate. */
+static void fit_packet(uint32_t now){
+    unsigned k=fit_turn++&3u,i=k&1u,draft=k>>1;
+    uint32_t bit=1u<<(2*i);
+    E13Fit *f=draft?&candidate[i]:&nv.fit[i];
+    uint32_t valid=(draft?preview_mask:nv.mask)&bit;
+    uint8_t p[64];e10_packet(p,E13_CAL_POINTS,ctl.peer,draft?preview_id:nv.generation);
+    sw_put32(p+16,bit|(draft?8u:0u)|(valid?16u:0u));
+    sw_put32(p+20,f->n);sw_put32(p+24,f->gain);sw_put32(p+28,f->maxerr);
+    for(unsigned j=0;j<E13_POINTS;++j){
+        sw_put32(p+32+8*j,f->p[j].raw);sw_put32(p+36+8*j,f->p[j].mv);
+    }
     offer(0,SW_CONTROL,p,0,now);
 }
 static Result run_stats;
@@ -543,13 +560,15 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         sw_put16(p+26,valid);
         offer(0,SW_TELEMETRY,p,0,now);status_packet(now);
     }
-    if(due(now,&next_diag,SYNC_CLOCK/5u)){
+    bool diag=due(now,&next_diag,SYNC_CLOCK/5u);
+    if(diag){
         if(raw_valid)raw_packet(now);
         metrics_packet(now);nv_packet(now);cal_info_packet(now);
     }
     if(cal_wait&&(ctl.state!=E10_INHIBITED||fault)){reply_cal(cal_id,cal_mask,cal_ref,E10_DENIED);cal_wait=0;}
     if(cal_wait&&(int32_t)(raw_serial-cal_serial)>=0){reply_cal(cal_id,cal_mask,cal_ref,E10_OK);cal_wait=0;}
     if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
+    if(diag&&tx_high.head-tx_high.tail<E04_QCAP)fit_packet(now);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();
@@ -682,7 +701,7 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
         *a=(Stats){.min={4095,4095,4095}};raw_blocks=0;raw_valid=1;++raw_serial;raw_ms=last_ms;
         scale_mask=0;
         for(unsigned i=0;i<2;++i){unsigned c=2*i;uint32_t bit=1u<<c;
-            if((nv.mask&bit)&&(raw_minmax[c]>>16)<4095u&&e11_scale(nv.fit[i],raw_mean[c],&scaled[i]))scale_mask|=bit;
+            if((nv.mask&bit)&&(raw_minmax[c]>>16)<4095u&&e13_scale(&nv.fit[i],raw_mean[c],&scaled[i]))scale_mask|=bit;
         }
     }
     if(frontier>=2u*SYNC_HALF)history_ready=1;
