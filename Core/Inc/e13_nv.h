@@ -42,8 +42,7 @@ static bool nv_read(unsigned slot,E11Record *r){
     return !nv_read_error;
 }
 static bool nv_blank(const E11Record *r){for(unsigned i=0;i<E11_NV_WORDS;++i)if(r->word[i]!=UINT32_MAX)return false;return true;}
-/* Legacy records occupy one physical 64-byte slot; E13 records occupy
- * two consecutive slots; E14 records occupy four. The final
+/* E15 occupies two consecutive 64-byte slots. The final
  * doubleword commits the entire transaction. Torn/nonblank slots never reused. */
 static bool nv_read_span(unsigned slot,unsigned span,uint32_t *w){
     if(slot+span>E11_NV_SLOTS)return false;
@@ -61,13 +60,12 @@ static void nv_load(E13Config *c){
         if(!nv_read(i,&r)){nv_slot=i+1u;continue;}
         if(nv_blank(&r))continue;
         nv_slot=i+1u;
-        if(r.word[0]==E13_NV_MAGIC||r.word[0]==E13_OLD_MAGIC){
-            unsigned span=r.word[0]==E13_NV_MAGIC?E13_NV_SPAN:2u;
+        if(r.word[0]==E13_NV_MAGIC){
             E13Record full;
-            if(nv_read_span(i,span,full.word)&&
-                (span==E13_NV_SPAN?e13_decode(&full,&v):e14_import13(full.word,&v))&&v.generation>c->generation)*c=v;
-            i+=span-1u;nv_slot=i+1u> E11_NV_SLOTS?E11_NV_SLOTS:i+1u;
-        }else if(e13_import(&r,&v)&&v.generation>c->generation)*c=v;
+            if(nv_read_span(i,E13_NV_SPAN,full.word)&&e13_decode(&full,&v)&&v.generation>c->generation)*c=v;
+            i+=E13_NV_SPAN-1u;nv_slot=i+1u>E11_NV_SLOTS?E11_NV_SLOTS:i+1u;
+        }
+        /* Old records remain occupied, but are not interpreted. */
     }
 }
 #define NV_ERRORS (FLASH_SR_OPERR|FLASH_SR_PROGERR|FLASH_SR_WRPERR|FLASH_SR_PGAERR|FLASH_SR_SIZERR|FLASH_SR_PGSERR|FLASH_SR_MISERR|FLASH_SR_FASTERR|FLASH_SR_RDERR|FLASH_SR_OPTVERR)
