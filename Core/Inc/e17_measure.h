@@ -12,9 +12,9 @@
 enum {E17_IV=1,E17_PRED=2,E17_SHORT=4,E17_NEG=8,E17_POWER=16,
       E17_READY=32,E17_NOMINAL=64,E17_NEXT=128};
 typedef struct {uint32_t lo,hi,base,slope;} E17Segment;
-typedef struct {E17Segment s[11];uint8_t bin[256];uint32_t n,hi;} E17Scale;
+typedef struct {E17Segment s[11];uint8_t bin[256];uint16_t lut[1025],knot[11][4];uint32_t knot_n,n,hi;} E17Scale;
 typedef struct {E17Scale voltage[2];uint32_t i_start,i_base,i_slope,valid,nominal;} E17Scales;
-static inline void e17_prepare_voltage(E17Scale *s,const E13Fit *f){
+static inline void e17_prepare_segments(E17Scale *s,const E13Fit *f){
     *s=(E17Scale){0};
     if(f->n<2||!f->gain)return;
     s->hi=f->p[f->n-1u].raw/1000u;
@@ -38,12 +38,41 @@ static inline void e17_prepare_voltage(E17Scale *s,const E13Fit *f){
         s->bin[k]=(uint8_t)j;
     }
 }
-static inline uint16_t e17_voltage(const E17Scale *s,uint32_t raw){
+static inline uint16_t e17_voltage_segment(const E17Scale *s,uint32_t raw){
     if(raw>s->hi||!s->n)return E17_INVALID;
     unsigned j=s->bin[raw>>4];
     while(raw>s->s[j].hi)++j;
     const E17Segment *p=&s->s[j];
     return (uint16_t)((p->base+(raw-p->lo)*p->slope+E17_ONE/2u)>>E17_Q);
+}
+/* 4-count table cells. Interpolate only within one affine segment.
+ * Cells crossing knots use four precomputed exact Q16 results.
+ * At most one tagged cell per segment end; no search in hot path. */
+#define E17_LUT_TAG 0x8000u
+static inline void e17_prepare_voltage(E17Scale *s,const E13Fit *f){
+    e17_prepare_segments(s,f);
+    for(unsigned k=0;k<=1024u;++k){
+        uint32_t raw=k*4u;
+        uint16_t v=e17_voltage_segment(s,raw);
+        if(v==E17_INVALID){s->lut[k]=E17_LUT_TAG|15u;continue;}
+        unsigned j=s->bin[raw>>4];
+        while(raw>s->s[j].hi)++j;
+        s->lut[k]=v;
+        if(raw+4u>s->s[j].hi){
+            unsigned idx=s->knot_n++;
+            if(idx>=11u){s->n=0;return;} /* defensive: impossible with <=11 segments */
+            s->lut[k]=(uint16_t)(E17_LUT_TAG|idx);
+            for(unsigned r=0;r<4u;++r)s->knot[idx][r]=e17_voltage_segment(s,raw+r);
+        }
+    }
+}
+static inline uint16_t e17_voltage(const E17Scale *s,uint32_t raw){
+    if(raw>s->hi||!s->n)return E17_INVALID;
+    uint32_t k=raw>>2,a=s->lut[k],r=raw&3u;
+    if(a&E17_LUT_TAG)return s->knot[a&15u][r];
+    uint32_t b=s->lut[k+1u];
+    if(b&E17_LUT_TAG)b=s->knot[b&15u][0];
+    return (uint16_t)((a*(4u-r)+b*r+2u)>>2);
 }
 static inline void e17_prepare(E17Scales *s,const E13Config *c){
     *s=(E17Scales){0};s->nominal=c->iref==0;

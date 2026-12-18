@@ -1,4 +1,4 @@
-/* E17AB: physical PA11 after explicit interlock; logic-only bench; no supply control. */
+/* E17AB2: physical PA11 after explicit interlock; logic-only bench; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
@@ -744,6 +744,14 @@ static void e17_packet(uint32_t now){
     offer(0,SW_CONTROL,p,0,now);
 }
 static Result run_stats;
+static void e17_fault_packet(uint32_t now){
+    uint8_t p[64];e10_packet(p,E17_FAULT,ctl.peer,fault);
+    const uint32_t words[]={work.capture_bad,edge_overflow,work.edge_order_bad,
+        work.dropped[0],work.dropped[1],work.dropped[2],work.dropped[3],
+        work.high_peak,work.wave_peak,work.cap_peak,run_stats.max_block_cycles,work.max_load_cycles};
+    for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
 static void metrics_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_METRICS,ctl.peer,++metrics_id);
     const uint32_t words[]={run_stats.status,run_stats.max_block_cycles,run_stats.max_process_cycles,run_stats.max_dma_lag,
@@ -793,7 +801,9 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(diag&&raw_valid&&tx_high.head-tx_high.tail<E04_QCAP)scale_packet(now);
     /* Stagger engineering reports from the eight-frame diagnostic burst. */
     if(due(now,&next_eng,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
-    if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)e17_packet(now);
+    if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP){
+        if(fault)e17_fault_packet(now);else e17_packet(now);
+    }
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();
@@ -937,6 +947,9 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
         }
     }
     if(frontier>=2u*SYNC_HALF)history_ready=1;
+    /* Service a completed UART frame between ADC copy and the expensive
+       classified work. Otherwise wire idle time scales with full block cost. */
+    tx_service();
     if(history_ready)work_block(frontier-2u*SYNC_HALF);
     uint32_t load_dt=DWT->CYCCNT-load_start;
     if(load_dt>work.max_load_cycles)work.max_load_cycles=load_dt;

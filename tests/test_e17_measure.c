@@ -19,6 +19,16 @@ int main(void){
         unsigned err=(unsigned)abs((int)v-(int)((mv+50u)/100u));if(err>maxerr)maxerr=err;
         assert(err<=1);
     }
+    /* Dense and non-integer knots, partial last cell, many cell tags. */
+    E13Fit dense={0};E17Scale ds;
+    assert(e13_add(&dense,750,0));
+    for(unsigned j=1;j<10;++j)assert(e13_add(&dense,51000+j*500u,j*100000u));
+    e17_prepare_voltage(&ds,&dense);
+    assert(ds.n&&ds.knot_n<=11);
+    for(unsigned raw=0;raw<4096;++raw){
+        uint16_t v=e17_voltage(&ds,raw),ref=e17_voltage_segment(&ds,raw);
+        if(ref==E17_INVALID)assert(v==ref);else assert(abs((int)v-(int)ref)<=1);
+    }
     for(unsigned raw=0;raw<4095;++raw)
         assert(abs((int)e17_current(&s,raw)-(int)((e15_current_ma(raw*1000,0,0,0)+50)/100))<=1);
     c.izero=1765;c.ihigh=100000;c.iref=16000;assert(e15_current_gain_valid(c.izero,c.ihigh,c.iref));
