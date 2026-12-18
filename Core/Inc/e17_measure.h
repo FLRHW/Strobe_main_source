@@ -1,0 +1,132 @@
+#ifndef E17_MEASURE_H
+#define E17_MEASURE_H
+#include "e16_measure.h"
+/* Diagnostic only: no limit or actuation logic. 500k complete scans/s.
+ * Piecewise calibration compiled at boot to Q16 decivolts/deciamps.
+ * Only within calibrated ADC range. No per-scan divide or 64-bit scale. */
+#define E17_HIST 4u
+#define E17_RING 320u
+#define E17_Q 16u
+#define E17_ONE (1u<<E17_Q)
+#define E17_INVALID 65535u
+enum {E17_IV=1,E17_PRED=2,E17_SHORT=4,E17_NEG=8,E17_POWER=16,
+      E17_READY=32,E17_NOMINAL=64,E17_NEXT=128};
+typedef struct {uint32_t lo,hi,base,slope;} E17Segment;
+typedef struct {E17Segment s[11];uint8_t bin[256];uint32_t n,hi;} E17Scale;
+typedef struct {E17Scale voltage[2];uint32_t i_start,i_base,i_slope,valid,nominal;} E17Scales;
+static inline void e17_prepare_voltage(E17Scale *s,const E13Fit *f){
+    *s=(E17Scale){0};
+    if(f->n<2||!f->gain)return;
+    s->hi=f->p[f->n-1u].raw/1000u;
+    if(s->hi>4094u)s->hi=4094u;
+    uint32_t lo=0,hi=f->p[0].raw/1000u;
+    s->s[s->n++]=(E17Segment){lo,hi,0,0};lo=hi+1u;
+    for(unsigned j=1;j<f->n;++j){
+        E13Point a=f->p[j-1u],b=f->p[j];
+        hi=b.raw/1000u;if(hi>s->hi)hi=s->hi;
+        if(lo>hi)continue;
+        uint64_t den=(uint64_t)(b.raw-a.raw)*100u;
+        uint64_t dv=(uint64_t)(b.mv-a.mv)*E17_ONE;
+        uint32_t base=(uint32_t)(((uint64_t)a.mv*E17_ONE+50u)/100u+
+            (dv*(lo*1000u-a.raw)+den/2u)/den);
+        uint32_t slope=hi==lo?0u:(uint32_t)((dv*1000u+den/2u)/den);
+        s->s[s->n++]=(E17Segment){lo,hi,base,slope};lo=hi+1u;
+    }
+    unsigned j=0;
+    for(unsigned k=0;k<256u;++k){
+        while(j+1<s->n&&k*16u>s->s[j].hi)++j;
+        s->bin[k]=(uint8_t)j;
+    }
+}
+static inline uint16_t e17_voltage(const E17Scale *s,uint32_t raw){
+    if(raw>s->hi||!s->n)return E17_INVALID;
+    unsigned j=s->bin[raw>>4];
+    while(raw>s->s[j].hi)++j;
+    const E17Segment *p=&s->s[j];
+    return (uint16_t)((p->base+(raw-p->lo)*p->slope+E17_ONE/2u)>>E17_Q);
+}
+static inline void e17_prepare(E17Scales *s,const E13Config *c){
+    *s=(E17Scales){0};s->nominal=c->iref==0;
+    if((c->mask&7u)!=7u)return;
+    e17_prepare_voltage(&s->voltage[0],&c->fit[0]);
+    e17_prepare_voltage(&s->voltage[1],&c->fit[1]);
+    if(!s->voltage[0].n||!s->voltage[1].n)return;
+    s->i_start=c->izero/1000u+1u;
+    uint64_t den=c->iref?(uint64_t)(c->ihigh-c->izero)*100u:273u*100u;
+    uint64_t num=(uint64_t)(c->iref?c->iref:44u)*E17_ONE;
+    s->i_base=(uint32_t)((num*(s->i_start*1000u-c->izero)+den/2u)/den);
+    s->i_slope=(uint32_t)((num*1000u+den/2u)/den);s->valid=1;
+}
+static inline uint16_t e17_current(const E17Scales *s,uint32_t raw){
+    if(raw>=4095u)return E17_INVALID;
+    if(raw<s->i_start)return 0;
+    return (uint16_t)((s->i_base+(raw-s->i_start)*s->i_slope+E17_ONE/2u)>>E17_Q);
+}
+typedef struct {int64_t sum;uint32_t n,bad,neg;} E17Integral;
+static inline void e17_integrate(E17Integral *a,const E17Scales *s,uint16_t (*v)[3],uint32_t n){
+    if(!s->valid){a->bad+=n;return;}
+    int64_t sum=a->sum;uint32_t bad=a->bad,neg=a->neg;
+    for(uint32_t k=0;k<n;++k){
+        uint16_t bus=e17_voltage(&s->voltage[0],v[k][0]);
+        uint16_t col=e17_voltage(&s->voltage[1],v[k][2]);
+        uint16_t cur=e17_current(s,v[k][1]);
+        if(bus==E17_INVALID||col==E17_INVALID||cur==E17_INVALID){++bad;continue;}
+        int32_t p=((int32_t)bus-col)*(int32_t)cur;
+        if(p<0)++neg;
+        sum+=p;
+    }
+    a->sum=sum;a->bad=bad;a->neg=neg;a->n+=n;
+}
+static inline bool e17_integral_mj(const E17Integral *a,uint32_t *mj){
+    *mj=0;if(!a->n||a->bad||a->sum<0)return false;
+    *mj=(uint32_t)(((uint64_t)a->sum+25000u)/50000u);return true;
+}
+typedef struct {uint16_t v[E17_HIST];uint32_t n,pos,sum;} E17History;
+static inline void e17_residual(E17History *h,uint16_t dv){
+    if(h->n==E17_HIST)h->sum-=h->v[h->pos];else ++h->n;
+    h->v[h->pos]=dv;h->sum+=dv;h->pos=(h->pos+1u)%E17_HIST;
+}
+static inline uint32_t e17_mean(const E17History *h){return h->n?(h->sum+h->n/2u)/h->n:0;}
+static inline bool e17_predict(const E17History *h,uint32_t cap,uint32_t bus,uint32_t *mj){
+    *mj=0;uint32_t post=e17_mean(h);
+    if(!h->n||!cap||cap>60000u||bus>10000u||post>bus)return false;
+    *mj=(uint32_t)(((uint64_t)cap*(bus*bus-post*post)+100000u)/200000u);return true;
+}
+/* Frequency is centihertz. 1 s or two nominal periods, whichever longer.
+ * Actual edge timestamps populate a trailing scan-domain window. */
+static inline uint32_t e17_window(uint32_t chz){
+    if(chz<5u||chz>29999u)return 0;
+    return chz>=200u?500000u:(100000000u+chz-1u)/chz;
+}
+typedef struct {uint32_t edge,mj;uint8_t bad;} E17Event;
+typedef struct {
+    E17Event q[E17_RING];uint64_t sum;
+    uint32_t duration,start,end,head,n,bad,ready,overflow;
+} E17Rolling;
+static inline void e17_reset(E17Rolling *w,uint32_t now,uint32_t duration){
+    w->sum=0;w->duration=duration;w->start=w->end=now;w->head=w->n=w->bad=w->ready=w->overflow=0;
+}
+static inline void e17_roll(E17Rolling *w,uint32_t end){
+    if(!w->duration)return;
+    w->end=end;if(end-w->start>=w->duration)w->ready=1;
+    while(w->n&&end-w->q[w->head].edge>=w->duration){
+        E17Event *p=&w->q[w->head];w->sum-=p->mj;w->bad-=p->bad;
+        if(++w->head==E17_RING)w->head=0;
+        --w->n;
+    }
+}
+static inline void e17_push(E17Rolling *w,uint32_t edge,const E16Measure *m){
+    if(!w->duration)return;
+    e17_roll(w,edge);
+    if(w->n==E17_RING){w->overflow=1;return;}
+    unsigned pos=w->head+w->n;if(pos>=E17_RING)pos-=E17_RING;
+    uint8_t bad=(m->flags&E16_ENERGY)==0;
+    w->q[pos]=(E17Event){edge,bad?0u:m->energy_mj,bad};
+    w->sum+=w->q[pos].mj;w->bad+=bad;++w->n;
+}
+static inline uint32_t e17_power(const E17Rolling *w){
+    if(!w->duration||!w->ready||w->bad||w->overflow)return 0;
+    /* mJ / (scans / 500000) -> 0.1 W */
+    return (uint32_t)((w->sum*5000u+w->duration/2u)/w->duration);
+}
+#endif

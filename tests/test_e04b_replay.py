@@ -19,6 +19,7 @@ harness = r'''
 #include "e04_load.h"
 #include "e13_live.h"
 #include "e16_measure.h"
+#include "e17_measure.h"
 static E10Control ctl={.peer=1};
 
 #define __DMB() ((void)0)
@@ -33,6 +34,11 @@ static uint32_t pulse_config,pulse_accepted;
 static struct {uint32_t pending,configured_id;} shadow={0,1};
 static struct {uint32_t accepted;} timing={1};
 static E16Window energy_window;
+static E17Rolling rolling;
+static E17Scales iv_scale;
+static E17Integral iv_pulse;
+static uint32_t e17_pulse_epoch,e17_history_epoch;
+static void e17_context(uint32_t base){(void)base;}
 static void capture_on_edge(EdgeEvent e){(void)e;}
 static struct {uint32_t edge_order_bad; uint64_t sum_current,sum_raw_product;} work;
 
@@ -41,6 +47,7 @@ typedef struct {
     E04Pulse p;
     uint64_t current,product;
     uint16_t pre,post;
+    E17Integral iv;
 } Log;
 static Log logbuf[1024],expected[1024];
 static uint32_t logn;
@@ -52,7 +59,7 @@ static void wave_add(uint32_t seq,const uint16_t *v){
 static void pulse_finish(uint32_t boundary){
     assert(pulse_config==1 && pulse_accepted==1);
     assert(logn<1024u);
-    logbuf[logn++]=(Log){.kind=2,.p=pulse,.first_scan=pulse_first_scan,.pre=pulse_pre,.post=mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],.current=work.sum_current,.product=work.sum_raw_product};
+    logbuf[logn++]=(Log){.kind=2,.p=pulse,.first_scan=pulse_first_scan,.pre=pulse_pre,.post=mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],.current=work.sum_current,.product=work.sum_raw_product,.iv=iv_pulse};
 }
 ''' + body + r'''
 static void reference(uint32_t base){
@@ -66,6 +73,7 @@ static void reference(uint32_t base){
                 pulse_first_scan=e.boundary;
                 pulse_pre=mirror[(e.boundary-3u)&(SYNC_MIRROR-1u)][0];
                 pulse_config=shadow.pending?0:shadow.configured_id;pulse_accepted=timing.accepted;
+                iv_pulse=(E17Integral){0};e17_pulse_epoch=e17_history_epoch;
                 pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
             }else{
                 if(!pulse_active)++work.edge_order_bad;else pulse_finish(e.boundary);
@@ -76,6 +84,13 @@ static void reference(uint32_t base){
         const uint16_t *v=mirror[i&(SYNC_MIRROR-1u)];
         if(pulse_active){
             uint32_t vb=v[0],ic=v[1],vc=v[2];
+            ++iv_pulse.n;
+            if(vb>iv_scale.voltage[0].hi||vc>iv_scale.voltage[1].hi||ic>=4095u)++iv_pulse.bad;
+            else{
+                int32_t p=(int32_t)e17_current(&iv_scale,ic)*((int32_t)e17_voltage(&iv_scale.voltage[0],vb)-e17_voltage(&iv_scale.voltage[1],vc));
+                if(p<0)++iv_pulse.neg;
+                iv_pulse.sum+=p;
+            }
             if(!pulse.n)pulse.bus_first=vb;
             pulse.bus_last=vb;if(vb<pulse.bus_min)pulse.bus_min=vb;
             if(ic>pulse.ipeak)pulse.ipeak=ic;
@@ -96,7 +111,7 @@ static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
         ++edge_head;
     }
     pulse_active=logn=0;next_wave=origin;wave_step=step;
-    energy_window=(E16Window){.start=origin};memset(mirror,0,sizeof mirror);
+    energy_window=(E16Window){.start=origin};e17_reset(&rolling,origin,500000u);memset(mirror,0,sizeof mirror);
     memset(&pulse,0,sizeof pulse);memset(&work,0,sizeof work);
     for(uint32_t base=0;base<4096;base+=SYNC_HALF){
         for(uint32_t k=0;k<SYNC_HALF;++k){
@@ -111,6 +126,10 @@ static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
     assert(!pulse_active && edge_head==edge_tail && !work.edge_order_bad);
 }
 int main(void){
+    E13Config c={.mask=7};
+    assert(e13_add(&c.fit[0],0,0)&&e13_add(&c.fit[0],4000000,800000));
+    assert(e13_add(&c.fit[1],0,0)&&e13_add(&c.fit[1],3900000,800000));
+    e17_prepare(&iv_scale,&c);
     const uint32_t steps[]={0,25,50,1000,7};
     for(unsigned wrap=0;wrap<2;++wrap){
     uint32_t origin=wrap?UINT32_MAX-2047u:0u;
@@ -127,12 +146,13 @@ int main(void){
                 assert(a->kind==b->kind&&a->seq==b->seq&&a->v0==b->v0&&a->v1==b->v1&&a->v2==b->v2);
                 assert(a->p.n==b->p.n&&a->p.ipeak==b->p.ipeak&&a->p.bus_first==b->p.bus_first);
                 assert(a->p.bus_last==b->p.bus_last&&a->p.bus_min==b->p.bus_min&&a->p.col_peak==b->p.col_peak);
+                assert(a->iv.sum==b->iv.sum&&a->iv.n==b->iv.n&&a->iv.bad==b->iv.bad&&a->iv.neg==b->iv.neg);
                 assert(a->current==b->current&&a->product==b->product&&a->first_scan==b->first_scan&&a->pre==b->pre&&a->post==b->post);
             }
         }
     }
     }
-    puts("E16 actual work_block replay matches per-scan reference, including scan index rollover");
+    puts("E17 actual work_block replay matches per-scan reference, including scan index rollover");
     return 0;
 }
 '''
@@ -144,3 +164,4 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-pedantic", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                     "-I", str(root / "Core/Inc"), str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
