@@ -1,4 +1,4 @@
-/* E15: physical PA11 after explicit interlock; logic-only bench; no supply control. */
+/* E16: physical PA11 after explicit interlock; logic-only bench; no supply control. */
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
@@ -7,6 +7,7 @@
 #include "e13_live.h"
 #include "e13_nv.h"
 #include "e15_arm.h"
+#include "e16_measure.h"
 #include "e09_live.h"
 #include "strobe_request.h"
 #define LINK_RX_N 512u
@@ -65,7 +66,11 @@ static uint32_t tx_seq,rx_seq,next_tele,next_diag;
 static SWParser rx_parser;
 static E04Pulse pulse;
 static uint32_t pulse_active,pulse_first_scan;
-static uint64_t pulse_product_start;
+static uint16_t pulse_pre;
+static uint32_t pulse_config, pulse_accepted;
+static E16Measure eng;
+static E16Window energy_window;
+static uint32_t eng_id;
 typedef struct {uint32_t state,id,pulse_id,anchor,rising,offset;uint16_t sample[E05_CAP_N][3];} CaptureSlot;
 static CaptureSlot cap[2]; /* one reserved pair: rising and falling */
 static uint32_t cap_selected,next_cap,cap_next_tx;
@@ -250,6 +255,17 @@ static __attribute__((optimize("O2"))) void tx_service(void)
     LL_DMA_SetDataLength(DMA1,LL_DMA_CHANNEL_3,tx_len);
     transmitting=1;LL_DMA_EnableChannel(DMA1,LL_DMA_CHANNEL_3);
 }
+static bool e16_pulse_payload_valid(const uint8_t *p){
+    unsigned n=p[0];
+    if(!n||n>E05_PULSE_N||!e05_zero(p+1,3))return false;
+    for(unsigned i=0;i<n;++i){
+        const uint8_t *q=p+4u+i*E05_PULSE_BYTES;
+        if(!sw_get32(q)||sw_get16(q+26)&~1023u)return false;
+        for(unsigned j=12u;j<20u;j+=2u)if(sw_get16(q+j)>4095u)return false;
+        if(sw_get16(q+20)>10000u||sw_get16(q+22)>10000u)return false;
+    }
+    return e05_zero(p+4u+n*E05_PULSE_BYTES,(E05_PULSE_N-n)*E05_PULSE_BYTES);
+}
 static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t type,const uint8_t *p,uint32_t n,uint32_t now)
 {
     ++work.offered[kind];
@@ -262,7 +278,7 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
     TxFrame *f=&q->q[q->head&(q->capacity-1u)];
     (void)now;
     f->kind=(uint8_t)kind;f->n=(uint8_t)n;f->type=type;
-    if(kind&&!e05_payload_valid(type,p)){++work.packet_bad;return;}
+    if(kind&&!(type==SW_PULSE?e16_pulse_payload_valid(p):e05_payload_valid(type,p))){++work.packet_bad;return;}
     memcpy(f->data,p,sw_len(type));
     ++q->head;++work.queued[kind];
     if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
@@ -291,7 +307,7 @@ static __attribute__((optimize("O2"))) void wave_add(uint32_t seq,const uint16_t
     ++wave_n;++work.wave_samples;
     if(wave_n==E05_WAVE_N)wave_flush(DWT->CYCCNT);
 }
-static __attribute__((optimize("O2"))) void pulse_finish(void)
+static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
 {
     ++work.pulses_measured;
     uint32_t n=pulse.n;
@@ -303,12 +319,19 @@ static __attribute__((optimize("O2"))) void pulse_finish(void)
     work.last_bus_first=pulse.bus_first;work.last_bus_last=pulse.bus_last;
     work.last_bus_min=n?pulse.bus_min:0;work.last_col_peak=pulse.col_peak;
     pulse_ms=last_ms;
+    bool cap_ok=nv.generation&&pulse_config&&pulse_config==shadow.configured_id&&pulse_accepted==timing.accepted&&
+        !shadow.pending&&shadow.configured[3]==nv.cap;
+    eng=e16_measure(&nv,pulse_pre,mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],
+        (uint16_t)pulse.ipeak,(uint16_t)pulse.col_peak,n,cap_ok);
+    eng_id=work.pulses_measured;
+    e16_add_pulse(&energy_window,boundary,&eng);
     if(!work.pulse_stream)return;
     if(!pulse_n){memset(pulse_p,0,sizeof pulse_p);pulse_since=DWT->CYCCNT;}
     uint8_t *p=pulse_p+4u+E05_PULSE_BYTES*pulse_n;
-    e05_pulse_put(p,work.pulses_measured,pulse_first_scan,n,(uint16_t)pulse.ipeak,
-        (uint16_t)pulse.bus_first,(uint16_t)pulse.bus_last,(uint16_t)(n?pulse.bus_min:0),
-        (uint16_t)pulse.col_peak,work.sum_raw_product-pulse_product_start);
+    sw_put32(p,eng_id);sw_put32(p+4,pulse_first_scan);sw_put32(p+8,n);
+    const uint16_t words[]={eng.raw_i,eng.raw_pre,eng.raw_post,eng.raw_col,eng.pre_dv,eng.post_dv,eng.i_da,eng.flags};
+    for(unsigned k=0;k<8u;++k)sw_put16(p+12u+2u*k,words[k]);
+    sw_put32(p+28,eng.energy_mj);
     ++pulse_n;++work.pulse_records;
     if(pulse_n==E05_PULSE_N)pulse_flush(DWT->CYCCNT);
 }
@@ -380,11 +403,13 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
             capture_on_edge(e);
             if(e.rising) {
                 if(pulse_active)++work.edge_order_bad;
-                pulse_first_scan=e.boundary;pulse_product_start=work.sum_raw_product;
+                pulse_first_scan=e.boundary;
+                pulse_pre=mirror[(e.boundary-3u)&(SYNC_MIRROR-1u)][0];
+                pulse_config=shadow.pending?0:shadow.configured_id;pulse_accepted=timing.accepted;
                 pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
             } else {
                 if(!pulse_active)++work.edge_order_bad;
-                else pulse_finish();
+                else pulse_finish(e.boundary);
                 pulse_active=0;
             }
             ++edge_tail;
@@ -403,6 +428,7 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
         }
         i=stop;
     }
+    e16_advance(&energy_window,end);
 }
 /* Publish configured ACK only once the timer ISR has activated the staged
  * plan, or after confirming a metadata-only transaction leaves it unchanged. */
@@ -461,7 +487,7 @@ static void lose_peer(void){
     if(!fault)inhibit(E10_WAIT);
     e15_exit(&arm);ctl.peer=0;ctl.last_cmd=ctl.cmd_result=ctl.cmd_op=0;
     shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
-    cal_pending=cal_wait=0;clear_preview();wave_n=0;
+    cal_pending=cal_wait=0;clear_preview();wave_n=0;eng=(E16Measure){0};eng_id=0;
     ++rx_total_errors;
 }
 static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
@@ -508,7 +534,7 @@ static void control_receive(const SWFrame *f){
         e15_exit(&arm);inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
         shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
         rx_seq=(uint16_t)(f->seq+1u);last_request=DWT->CYCCNT;++link_epoch;
-        cal_pending=cal_wait=0;clear_preview();wave_n=0;return;
+        cal_pending=cal_wait=0;clear_preview();wave_n=0;eng=(E16Measure){0};eng_id=0;return;
     }
     if(peer!=ctl.peer||fault)return;
     if(id==ctl.last_cmd){
@@ -655,6 +681,17 @@ static void scale_packet(uint32_t now){
     offer(0,SW_CONTROL,p,0,now);
 }
 
+static void engineering_packet(uint32_t now){
+    uint8_t p[64];e10_packet(p,E16_MEASURE,ctl.peer,eng_id);
+    uint32_t flags=eng.flags, power_valid=energy_window.ready&&energy_window.valid&&
+        (nv.mask&1u)&&nv.generation&&shadow.configured_id&&!shadow.pending&&shadow.configured[3]==nv.cap&&!fault;
+    if(fault)flags=0;
+    const uint32_t words[]={nv.generation,flags,flags&1u?eng.pre_dv:0,flags&2u?eng.post_dv:0,flags&4u?eng.i_da:0,flags&8u?eng.energy_mj:0,
+        pulse_ms,energy_window.end,power_valid?energy_window.power_dw:0,
+        energy_window.done_count,energy_window.done_bad,power_valid};
+    for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
 static Result run_stats;
 static void metrics_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_METRICS,ctl.peer,++metrics_id);
@@ -703,6 +740,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
     if(diag&&tx_high.head-tx_high.tail<E04_QCAP)fit_packet(now);
     if(diag&&raw_valid&&tx_high.head-tx_high.tail<E04_QCAP)scale_packet(now);
+    if(diag&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();
