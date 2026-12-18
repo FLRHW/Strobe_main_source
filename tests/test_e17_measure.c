@@ -53,14 +53,14 @@ int main(void){
     assert(e17_window(5)==20000000&&e17_window(50)==2000000&&e17_window(100)==1000000&&e17_window(200)==500000&&e17_window(29999)==500000);
     E17Rolling w;uint32_t t=UINT32_MAX-250000u;
     e17_reset(&w,t,1000000);E16Measure e={.flags=E16_ENERGY,.energy_mj=10000};
-    e17_push(&w,t+100u,&e);assert(!w.ready);
-    e17_push(&w,t+500100u,&e);e17_roll(&w,t+1000000u);
-    assert(w.ready&&w.n==2&&e17_power(&w)==100);
-    e17_roll(&w,t+1000100u);assert(w.n==1&&e17_power(&w)==50);
-    e.flags=0;e17_push(&w,t+1000200u,&e);assert(w.bad==1&&!e17_power(&w));
+    e17_push(&w,t+100u,&e,true,12000);assert(!w.ready);
+    e17_push(&w,t+500100u,&e,true,14000);e17_roll(&w,t+1000000u);
+    assert(w.ready&&w.n==2&&e17_power(&w)==100&&e18_lamp_power(&w)==130);
+    e17_roll(&w,t+1000100u);assert(w.n==1&&e17_power(&w)==50&&e18_lamp_power(&w)==70);
+    e.flags=0;e17_push(&w,t+1000200u,&e,false,99);assert(w.bad==1&&!e17_power(&w)&&w.lamp_bad==1&&!e18_lamp_power(&w));
     e17_roll(&w,t+2000200u);assert(w.n==0&&w.bad==0&&e17_power(&w)==0);
     e17_reset(&w,0,500000);e.flags=E16_ENERGY;e.energy_mj=30000000;
-    for(unsigned i=0;i<10000;++i){e17_push(&w,1667u*i,&e);assert(!w.overflow&&w.n<=300);}
-    assert(w.ready&&w.n==300&&e17_power(&w)==90000000);
+    for(unsigned i=0;i<10000;++i){e17_push(&w,1667u*i,&e,true,1000);assert(!w.overflow&&w.n<=300);}
+    assert(w.ready&&w.n==300&&e17_power(&w)==90000000&&e18_lamp_power(&w)==3000);
     printf("E17 integration, exact calibration comparison (max %u d-unit), residual, window, high-rate ring and wrap PASS\n",maxerr);
 }

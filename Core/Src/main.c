@@ -63,7 +63,7 @@ static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYL
 static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
 static uint32_t wave_since,pulse_since;
 static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
-static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_eng,next_e17;
+static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_eng,next_e17,next_e18;
 static SWParser rx_parser;
 static E04Pulse pulse;
 static uint32_t pulse_active,pulse_first_scan;
@@ -71,7 +71,7 @@ static uint16_t pulse_pre;
 static uint32_t pulse_config, pulse_accepted;
 static E16Measure eng;
 static E16Window energy_window;
-static uint32_t eng_id;
+static uint32_t eng_id,e18_col_flags,e18_col_on,e18_col_off;
 static E17Scales iv_scale;
 static E17Integral iv_pulse;
 static E17History residual;
@@ -349,7 +349,17 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
        e17_pulse_epoch==e17_history_epoch&&e17_predict(&residual,nv.cap,eng.pre_dv,&e17_pred_mj))e17_flags|=E17_PRED;
     if((eng.flags&E16_ENERGY)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
     else residual=(E17History){0};
-    e17_push(&rolling,boundary,&eng);
+    e17_push(&rolling,boundary,&eng,(e17_flags&E17_IV)!=0,e17_iv_mj);
+    /* Sampled maximum over the whole classified on-window (no blanking yet);
+     * off sample at falling boundary +3, same timing convention as BUS POST.
+     * Advisory only, never connected to the output-control path. */
+    e18_col_flags=e18_col_on=e18_col_off=0;
+    if(n&&(nv.mask&4u)){
+        uint16_t on=e17_voltage(&iv_scale.voltage[1],pulse.col_peak);
+        uint16_t off=e17_voltage(&iv_scale.voltage[1],mirror[(boundary+3u)&(SYNC_MIRROR-1u)][2]);
+        if(on!=E17_INVALID){e18_col_flags|=2u;e18_col_on=on;}
+        if(off!=E17_INVALID){e18_col_flags|=4u;e18_col_off=off;}
+    }
     e16_add_pulse(&energy_window,boundary,&eng);
     if(!work.pulse_stream)return;
     if(!pulse_n){memset(pulse_p,0,sizeof pulse_p);pulse_since=DWT->CYCCNT;}
@@ -743,6 +753,18 @@ static void e17_packet(uint32_t now){
     for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
+static void e18_packet(uint32_t now){
+    uint8_t p[64];e10_packet(p,28u,ctl.peer,eng_id);
+    bool ok=!fault&&e17_config&&shadow.configured_id==e17_config&&!shadow.pending&&
+        nv.generation&&(nv.mask&7u)==7u&&shadow.configured[3]==nv.cap;
+    bool power=ok&&rolling.ready&&!rolling.lamp_bad&&!rolling.overflow;
+    uint32_t flags=(power?1u:0u)|(!fault&&eng_id?e18_col_flags:0u);
+    const uint32_t words[]={flags,power?e18_lamp_power(&rolling):0u,
+        flags&2u?e18_col_on:0u,flags&4u?e18_col_off:0u,
+        rolling.end,rolling.duration,rolling.n,rolling.lamp_bad,nv.generation,0,0,0};
+    for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
+    offer(0,SW_CONTROL,p,0,now);
+}
 static Result run_stats;
 static void e17_fault_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E17_FAULT,ctl.peer,fault);
@@ -804,6 +826,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP){
         if(fault)e17_fault_packet(now);else e17_packet(now);
     }
+    if(due(now,&next_e18,SYNC_CLOCK/5u)&&!fault&&tx_high.head-tx_high.tail<E04_QCAP)e18_packet(now);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();
@@ -968,7 +991,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;TIM3->CR1=TIM_CR1_CEN;
+    next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     for(;;){
         if(!fault){

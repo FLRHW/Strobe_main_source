@@ -127,35 +127,40 @@ static inline uint32_t e17_window(uint32_t chz){
     if(chz<5u||chz>29999u)return 0;
     return chz>=200u?500000u:(100000000u+chz-1u)/chz;
 }
-typedef struct {uint32_t edge,mj;uint8_t bad;} E17Event;
+typedef struct {uint32_t edge,mj,lamp_mj;uint8_t bad,lamp_bad;} E17Event;
 typedef struct {
-    E17Event q[E17_RING];uint64_t sum;
-    uint32_t duration,start,end,head,n,bad,ready,overflow;
+    E17Event q[E17_RING];uint64_t sum,lamp_sum;
+    uint32_t duration,start,end,head,n,bad,lamp_bad,ready,overflow;
 } E17Rolling;
 static inline void e17_reset(E17Rolling *w,uint32_t now,uint32_t duration){
-    w->sum=0;w->duration=duration;w->start=w->end=now;w->head=w->n=w->bad=w->ready=w->overflow=0;
+    w->sum=w->lamp_sum=0;w->duration=duration;w->start=w->end=now;w->head=w->n=w->bad=w->lamp_bad=w->ready=w->overflow=0;
 }
 static inline void e17_roll(E17Rolling *w,uint32_t end){
     if(!w->duration)return;
     w->end=end;if(end-w->start>=w->duration)w->ready=1;
     while(w->n&&end-w->q[w->head].edge>=w->duration){
-        E17Event *p=&w->q[w->head];w->sum-=p->mj;w->bad-=p->bad;
+        E17Event *p=&w->q[w->head];w->sum-=p->mj;w->bad-=p->bad;w->lamp_sum-=p->lamp_mj;w->lamp_bad-=p->lamp_bad;
         if(++w->head==E17_RING)w->head=0;
         --w->n;
     }
 }
-static inline void e17_push(E17Rolling *w,uint32_t edge,const E16Measure *m){
+static inline void e17_push(E17Rolling *w,uint32_t edge,const E16Measure *m,bool lamp_valid,uint32_t lamp_mj){
     if(!w->duration)return;
     e17_roll(w,edge);
     if(w->n==E17_RING){w->overflow=1;return;}
     unsigned pos=w->head+w->n;if(pos>=E17_RING)pos-=E17_RING;
     uint8_t bad=(m->flags&E16_ENERGY)==0;
-    w->q[pos]=(E17Event){edge,bad?0u:m->energy_mj,bad};
-    w->sum+=w->q[pos].mj;w->bad+=bad;++w->n;
+    w->q[pos]=(E17Event){edge,bad?0u:m->energy_mj,lamp_valid?lamp_mj:0u,bad,!lamp_valid};
+    w->sum+=w->q[pos].mj;w->bad+=bad;w->lamp_sum+=w->q[pos].lamp_mj;w->lamp_bad+=!lamp_valid;++w->n;
 }
 static inline uint32_t e17_power(const E17Rolling *w){
     if(!w->duration||!w->ready||w->bad||w->overflow)return 0;
     /* mJ / (scans / 500000) -> 0.1 W */
     return (uint32_t)((w->sum*5000u+w->duration/2u)/w->duration);
+}
+static inline uint32_t e18_lamp_power(const E17Rolling *w){
+    if(!w->duration||!w->ready||w->lamp_bad||w->overflow)return 0;
+    uint64_t power=(w->lamp_sum*5000u+w->duration/2u)/w->duration;
+    return power>UINT32_MAX?UINT32_MAX:(uint32_t)power;
 }
 #endif
