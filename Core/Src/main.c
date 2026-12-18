@@ -62,7 +62,7 @@ static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYL
 static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
 static uint32_t wave_since,pulse_since;
 static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
-static uint32_t tx_seq,rx_seq,next_tele,next_diag;
+static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_eng;
 static SWParser rx_parser;
 static E04Pulse pulse;
 static uint32_t pulse_active,pulse_first_scan;
@@ -260,7 +260,7 @@ static bool e16_pulse_payload_valid(const uint8_t *p){
     if(!n||n>E05_PULSE_N||!e05_zero(p+1,3))return false;
     for(unsigned i=0;i<n;++i){
         const uint8_t *q=p+4u+i*E05_PULSE_BYTES;
-        if(!sw_get32(q)||sw_get16(q+26)&~1023u)return false;
+        if(!sw_get32(q)||(sw_get16(q+26)&~1023u))return false;
         for(unsigned j=12u;j<20u;j+=2u)if(sw_get16(q+j)>4095u)return false;
         if(sw_get16(q+20)>10000u||sw_get16(q+22)>10000u)return false;
     }
@@ -740,7 +740,8 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
     if(diag&&tx_high.head-tx_high.tail<E04_QCAP)fit_packet(now);
     if(diag&&raw_valid&&tx_high.head-tx_high.tail<E04_QCAP)scale_packet(now);
-    if(diag&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
+    /* Stagger engineering reports from the eight-frame diagnostic burst. */
+    if(due(now,&next_eng,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
     capture_service();tx_service();
@@ -902,7 +903,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_tele=next_diag=cap_next_tx=last;TIM3->CR1=TIM_CR1_CEN;
+    next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     for(;;){
         if(!fault){
