@@ -101,6 +101,16 @@ typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 static volatile uint16_t dma[SYNC_WORDS];
 static uint16_t mirror[SYNC_MIRROR][3];
 static volatile uint32_t frontier,active_adc;
+static uint32_t next_timing,diag_pending,last_comm_cycles,comm_stage,last_comm_stage,max_entry_lag;
+static uint32_t late_stage,late_flags,late_count,late_frontier,late_timer,late_cycles,late_entry_lag,late_comm_cycles,late_comm_stage;
+static inline bool acq_ready(void){
+    return active_adc&&(LL_DMA_IsActiveFlag_HT2(DMA1)||LL_DMA_IsActiveFlag_TC2(DMA1));
+}
+static void late_note(uint32_t stage,uint32_t ht,uint32_t tc,uint32_t elapsed,uint32_t lag){
+    late_stage=stage;late_flags=(ht?1u:0u)|(tc?2u:0u);
+    late_count=DMA1_Channel2->CNDTR;late_frontier=frontier;late_timer=TIM4->CNT;
+    late_cycles=elapsed;late_entry_lag=lag;late_comm_cycles=last_comm_cycles;late_comm_stage=last_comm_stage;
+}
 static volatile uint32_t outen,finished,high_arr,low_arr,rise_stamp;
 static volatile EdgeStats edge;
 static void lamp_low(void){LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);}
@@ -645,8 +655,9 @@ static void control_receive(const SWFrame *f){
 }
 static __attribute__((optimize("O2"))) void link_poll(void)
 {
-    apply_service();uint32_t n=link_rx_available();if(n>64u)n=64u;
+    apply_service();uint32_t n=link_rx_available();if(n>32u)n=32u;
     for(uint32_t i=0;i<n;++i){
+        if((i&7u)==0u&&acq_ready())break;
         SWFrame f;
         uint8_t st=sw_byte(&rx_parser,link_rx_byte(),(uint16_t)last_ms,&f);
         if(st==SW_NONE)continue;
@@ -808,11 +819,15 @@ static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint3
 static __attribute__((optimize("O2"))) void comm_service(void)
 {
     uint32_t t=DWT->CYCCNT,now=t;last_ms=e10_clock(&clock_ms,t);
-    apply_service();tx_service();
+    #define ACQ_YIELD(stage) do {comm_stage=(stage);if(acq_ready())goto done;} while(0)
+    ACQ_YIELD(1u);apply_service();tx_service();
+    ACQ_YIELD(2u);
     if(ctl.peer&&DWT->CYCCNT-last_request>SYNC_CLOCK/2u){++diag_rx[D_TIMEOUT];lose_peer(D_HEARTBEAT);}
     link_poll();
+    ACQ_YIELD(3u);
     if(shadow.configured[3]!=cap_candidate){cap_candidate=shadow.configured[3];cap_since=last_ms;}
     if(!fault&&!save_pending&&ctl.peer&&ctl.state==E10_INHIBITED&&!arm.calibration&&!arm.token&&!cal_wait&&!shadow.pending&&shadow.configured_id&&sw_cap_valid(cap_candidate)&&cap_candidate!=nv.cap&&cap_slot<CAP_NV_SLOTS&&last_ms-cap_since>=1500u){nv_next=nv;nv_next.cap=cap_candidate;save_pending=2;}
+    ACQ_YIELD(4u);
     if(due(now,&next_tele,SYNC_CLOCK/20u)){
         uint8_t p[110]={0};if(shadow.configured_id||shadow.pending)sw_request_report(&shadow,p);
         p[22]=ctl.state==E10_RUNNING||ctl.state==E10_ARMED||ctl.state==E10_STOPPING?2u:3u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
@@ -828,33 +843,60 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         sw_put16(p+26,valid);
         offer(0,SW_TELEMETRY,p,0,now);status_packet(now);
     }
-    bool diag=due(now,&next_diag,SYNC_CLOCK/5u);
-    if(diag){
-        if(raw_valid)raw_packet(now);
-        metrics_packet(now);nv_packet(now);cal_info_packet(now);
+    ACQ_YIELD(5u);
+    if(due(now,&next_diag,SYNC_CLOCK/5u))diag_pending|=63u;
+    /* Spread formerly grouped diagnostic packet construction over loops. */
+    if(diag_pending&&tx_high.head-tx_high.tail<E04_QCAP){
+        uint32_t bit=diag_pending&(~diag_pending+1u);diag_pending&=~bit;
+        switch(bit){
+        case 1u:if(raw_valid)raw_packet(now);break;
+        case 2u:metrics_packet(now);break;
+        case 4u:nv_packet(now);break;
+        case 8u:cal_info_packet(now);break;
+        case 16u:fit_packet(now);break;
+        case 32u:if(raw_valid)scale_packet(now);break;
+        default:break;
+        }
     }
+    ACQ_YIELD(6u);
     if(arm.token&&(uint32_t)(last_ms-arm.issued)>=30000u)e15_revoke(&arm);
     if(cal_wait&&(ctl.state!=E10_INHIBITED||fault||!arm.calibration)){reply_cal(cal_id,cal_mask,cal_ref,E10_DENIED);cal_wait=0;}
     if(cal_wait&&(int32_t)(raw_serial-cal_serial)>=0){reply_cal(cal_id,cal_mask,cal_ref,E10_OK);cal_wait=0;}
     if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
-    if(diag&&tx_high.head-tx_high.tail<E04_QCAP)fit_packet(now);
-    if(diag&&raw_valid&&tx_high.head-tx_high.tail<E04_QCAP)scale_packet(now);
+    ACQ_YIELD(7u);
     /* Stagger engineering reports from the eight-frame diagnostic burst. */
     if(due(now,&next_eng,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
+    ACQ_YIELD(8u);
     if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP){
         if(fault)e17_fault_packet(now);else e17_packet(now);
     }
+    ACQ_YIELD(9u);
     if(due(now,&next_e18,SYNC_CLOCK/5u)&&!fault&&tx_high.head-tx_high.tail<E04_QCAP)e18_packet(now);
+    ACQ_YIELD(10u);
     if(due(now,&next_linkdiag,SYNC_CLOCK)&&tx_high.head-tx_high.tail<E04_QCAP){
         uint8_t p[64];e10_packet(p,E19_DIAG,ctl.peer,disarm_reason);
         for(unsigned i=0;i<8;++i)sw_put32(p+16+4*i,diag_rx[i]);
         sw_put32(p+48,E19_MAIN_VERSION|(E19_MAIN_CAPS<<24));sw_put32(p+52,reset_csr);
         sw_put32(p+56,disarm_ms);sw_put32(p+60,disarm_pulses);offer(0,SW_CONTROL,p,0,now);
     }
+    ACQ_YIELD(11u);
+    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_timing,SYNC_CLOCK)){
+        uint8_t p[64];e10_packet(p,E21_TIMING,ctl.peer,fault);
+        const uint32_t words[]={late_stage,late_flags,late_count,late_frontier,late_timer,late_cycles,
+            late_stage?late_comm_cycles:last_comm_cycles,work.max_comm_cycles,max_entry_lag,late_entry_lag,late_stage?late_comm_stage:last_comm_stage,run_stats.max_block_cycles};
+        for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
+        offer(0,SW_CONTROL,p,0,now);
+    }
+    ACQ_YIELD(12u);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
+    ACQ_YIELD(13u);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
-    capture_service();tx_service();
-    uint32_t dt=DWT->CYCCNT-t;if(dt>work.max_comm_cycles)work.max_comm_cycles=dt;
+    ACQ_YIELD(14u);capture_service();
+    ACQ_YIELD(15u);tx_service();
+done:
+    last_comm_cycles=DWT->CYCCNT-t;last_comm_stage=comm_stage;
+    if(active_adc&&last_comm_cycles>work.max_comm_cycles)work.max_comm_cycles=last_comm_cycles;
+#undef ACQ_YIELD
 }
 static void work_reset(void)
 {
@@ -973,7 +1015,12 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
     if(LL_ADC_IsActiveFlag_OVR(ADC2))return S_ADC_OVR;
     if(LL_DMA_IsActiveFlag_TE2(DMA1))return S_DMA;
     if(!ht&&!tc) return (uint32_t)(now-*last)>S_TIMEOUT_TICKS?S_TIMEOUT:S_RUNNING;
-    if((ht&&tc)||((frontier/SYNC_HALF)&1u?!tc:!ht))return S_LATE;
+    uint32_t lead=sync_extend(frontier,(uint16_t)TIM4->CNT)-frontier;
+    uint32_t lag=lead>=SYNC_HALF?lead-SYNC_HALF:0u;
+    if(lead<=SYNC_RING&&lag>max_entry_lag)max_entry_lag=lag;
+    if((ht&&tc)||((frontier/SYNC_HALF)&1u?!tc:!ht)){
+        late_note(ht&&tc?1u:2u,ht,tc,0u,lag);return S_LATE;
+    }
     if(!validate_count(r))return S_COUNT;
     *last=now;
     if(ht)LL_DMA_ClearFlag_HT2(DMA1);else LL_DMA_ClearFlag_TC2(DMA1);
@@ -1004,7 +1051,8 @@ static uint32_t block(Result *r,Stats *a,uint32_t *last)
     if(elapsed>r->max_block_cycles)r->max_block_cycles=elapsed;
     if(LL_ADC_IsActiveFlag_OVR(ADC2))return S_ADC_OVR;
     if(LL_DMA_IsActiveFlag_TE2(DMA1))return S_DMA;
-    if(LL_DMA_IsActiveFlag_HT2(DMA1)||LL_DMA_IsActiveFlag_TC2(DMA1))return S_LATE;
+    ht=LL_DMA_IsActiveFlag_HT2(DMA1);tc=LL_DMA_IsActiveFlag_TC2(DMA1);
+    if(ht||tc){late_note(3u,ht,tc,elapsed,lag);return S_LATE;}
     return S_RUNNING;
 }
 static void run(void){
@@ -1015,7 +1063,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
+    next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     for(;;){
         if(!fault){
