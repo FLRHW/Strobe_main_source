@@ -8,8 +8,10 @@
 #include "e19_diag.h"
 #include "e20_recovery.h"
 #include "e23_tx_pipe.h"
+#include "e26_tx.h"
 #include "e13_nv.h"
 #include "e25_nv.h"
+#include "e26_nv.h"
 #include "e15_arm.h"
 #include "e16_measure.h"
 #include "e17_measure.h"
@@ -69,8 +71,10 @@ static uint32_t last_request,required_width,required_period;
 static volatile uint32_t pending_plan,staged_high,staged_low,staged_id,applied_id;
 static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
-static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
-static TxQueue tx_high={0,0,E04_QCAP,high_store},tx_wave={0,0,WAVE_QCAP,wave_store},tx_cap={0,0,E04_QCAP,cap_store};
+static TxFrame high_store[E04_QCAP],pulse_store[E26_PULSE_CAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
+static E26Arbiter tx_arb;
+static uint32_t pulse_queue_peak,control_deferred;
+static TxQueue tx_high={0,0,E04_QCAP,high_store},tx_pulse={0,0,E26_PULSE_CAP,pulse_store},tx_wave={0,0,WAVE_QCAP,wave_store},tx_cap={0,0,E04_QCAP,cap_store};
 typedef struct {uint8_t data[SW_MAX_WIRE];uint8_t len,kind;} TxWire;
 static TxWire tx_wire[2];
 static E23TxPipe tx_pipe;
@@ -296,9 +300,10 @@ static __attribute__((optimize("O2"))) void tx_service(void)
     /* Existing priority and capture pacing are retained. Only one frame
        is encoded per call; one additional wire slot can be staged. */
     uint32_t now=DWT->CYCCNT;
-    TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:
-        tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0?&tx_cap:&tx_wave;
-    if(q->head==q->tail)return;
+    unsigned lane=e26_pick(&tx_arb,tx_high.head!=tx_high.tail,tx_pulse.head!=tx_pulse.tail,
+        tx_wave.head!=tx_wave.tail,tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0);
+    if(lane==E26_EMPTY)return;
+    TxQueue *q=lane==E26_CONTROL?&tx_high:lane==E26_PULSE?&tx_pulse:lane==E26_CAPTURE?&tx_cap:&tx_wave;
     TxFrame *f=&q->q[q->tail&(q->capacity-1u)];
     TxWire *w=&tx_wire[e23_tx_slot(tx_pipe.head)];
     w->kind=f->kind;
@@ -330,7 +335,7 @@ static bool e16_pulse_payload_valid(const uint8_t *p){
 static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t type,const uint8_t *p,uint32_t n,uint32_t now)
 {
     ++work.offered[kind];
-    TxQueue *q=kind==2u?&tx_wave:kind==3u?&tx_cap:&tx_high;
+    TxQueue *q=kind==2u?&tx_wave:kind==3u?&tx_cap:kind==1u?&tx_pulse:&tx_high;
     uint32_t used=q->head-q->tail;
     if(used>=q->capacity) {
         ++work.dropped[kind];if(kind==2u)work.wave_samples_drop+=n;
@@ -344,6 +349,7 @@ static __attribute__((optimize("O2"),noinline)) void offer(uint32_t kind,uint8_t
     ++q->head;++work.queued[kind];
     if(kind==2u){if(used+1u>work.wave_peak)work.wave_peak=used+1u;}
     else if(kind==3u){if(used+1u>work.cap_peak)work.cap_peak=used+1u;}
+    else if(kind==1u){if(used+1u>pulse_queue_peak)pulse_queue_peak=used+1u;}
     else if(used+1u>work.high_peak)work.high_peak=used+1u;
 }
 static __attribute__((optimize("O2"))) void wave_flush(uint32_t now)
@@ -712,7 +718,7 @@ static void control_receive(const SWFrame *f){
         if(!e05_zero(p+24,40)||!e25_settings_valid(x))status=E10_INVALID;
         else if(ctl.state==E10_INHIBITED&&!cal_wait&&!arm.calibration&&!shadow.pending&&shadow.configured_id){
             if(limit_store.valid&&e25_equal(x,limit_store.settings))status=E10_OK;
-            else if(limit_store.next<E25_NV_SLOTS){limit_owner=false;limit_next=x;save_pending=3;status=E10_OK;}
+            else if(e26_available()){limit_owner=false;limit_next=x;save_pending=3;status=E10_OK;}
         }
     }else if(op==E25_ACK){
         if(e05_zero(p+20,44)&&arg&&!(arg&~E25_ALL)){e25_ack(&limits,(uint8_t)arg);status=E10_OK;}
@@ -723,9 +729,9 @@ static void control_receive(const SWFrame *f){
         if(ctl.state!=E10_INHIBITED||cal_wait||shadow.pending||!shadow.configured_id)status=E10_DENIED;
         else if(e05_zero(p+24,40)&&op==E11_CAP_SAVE&&token==0&&arg==shadow.configured[3]&&sw_cap_valid(arg)){
             if(arg==nv.cap){status=E10_OK;save_result=1;}
-            else if(cap_slot<CAP_NV_SLOTS){nv_next=nv;nv_next.cap=arg;save_pending=2;status=E10_OK;}
+            else if(e26_available()){nv_next=nv;nv_next.cap=arg;save_pending=2;status=E10_OK;}
         }
-        else if(e05_zero(p+24,40)&&nv_slot+E13_NV_SPAN<=E11_NV_SLOTS&&nv.generation<UINT32_MAX){
+        else if(e05_zero(p+24,40)&&e26_available()&&nv.generation<UINT32_MAX){
             nv_next=nv;
             if(op==E11_CAL_SAVE&&arm.calibration&&arg&&(arg==2u||(arg&~5u)==0)&&(preview_mask&arg)==arg&&token==preview_id){
                 for(unsigned i=0;i<2;++i)if(arg&(1u<<(2*i)))nv_next.fit[i]=candidate[i];
@@ -900,6 +906,9 @@ static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint3
     if((int32_t)(now-*next)>=0){++work.schedule_missed;*next=now+delta;}
     return 1;
 }
+static inline bool control_room(unsigned n){
+    return e26_room(tx_high.head,tx_high.tail,E04_QCAP,n);
+}
 static __attribute__((optimize("O2"))) void comm_service(void)
 {
     uint32_t t=DWT->CYCCNT,now=t;last_ms=e10_clock(&clock_ms,t);
@@ -910,9 +919,9 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     link_poll();
     ACQ_YIELD(3u);
     if(shadow.configured[3]!=cap_candidate){cap_candidate=shadow.configured[3];cap_since=last_ms;}
-    if(!fault&&!save_pending&&ctl.peer&&ctl.state==E10_INHIBITED&&!arm.calibration&&!arm.token&&!cal_wait&&!shadow.pending&&shadow.configured_id&&sw_cap_valid(cap_candidate)&&cap_candidate!=nv.cap&&cap_slot<CAP_NV_SLOTS&&last_ms-cap_since>=1500u){nv_next=nv;nv_next.cap=cap_candidate;save_pending=2;}
+    if(!fault&&!save_pending&&ctl.peer&&ctl.state==E10_INHIBITED&&!arm.calibration&&!arm.token&&!cal_wait&&!shadow.pending&&shadow.configured_id&&sw_cap_valid(cap_candidate)&&cap_candidate!=nv.cap&&e26_available()&&last_ms-cap_since>=1500u){nv_next=nv;nv_next.cap=cap_candidate;save_pending=2;}
     ACQ_YIELD(4u);
-    if(due(now,&next_tele,SYNC_CLOCK/20u)){
+    if(control_room(2u)&&due(now,&next_tele,SYNC_CLOCK/20u)){
         uint8_t p[110]={0};if(shadow.configured_id||shadow.pending)sw_request_report(&shadow,p);
         p[22]=ctl.state==E10_RUNNING||ctl.state==E10_ARMED||ctl.state==E10_STOPPING?2u:3u;p[23]|=8u|16u;sw_put16(p+24,(uint16_t)fault);
         uint16_t valid=0;
@@ -927,10 +936,11 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         sw_put16(p+26,valid);
         offer(0,SW_TELEMETRY,p,0,now);status_packet(now);
     }
+    if(!control_room(2u)&&(int32_t)(now-next_tele)>=0)++control_deferred;
     ACQ_YIELD(5u);
     if(due(now,&next_diag,SYNC_CLOCK/5u))diag_pending|=63u;
     /* Spread formerly grouped diagnostic packet construction over loops. */
-    if(diag_pending&&tx_high.head-tx_high.tail<E04_QCAP){
+    if(diag_pending&&control_room(1u+E26_CONTROL_RESERVE)){
         uint32_t bit=diag_pending&(~diag_pending+1u);diag_pending&=~bit;
         switch(bit){
         case 1u:if(raw_valid)raw_packet(now);break;
@@ -946,12 +956,12 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(arm.token&&(uint32_t)(last_ms-arm.issued)>=30000u)e15_revoke(&arm);
     if(cal_wait&&(ctl.state!=E10_INHIBITED||fault||!arm.calibration)){reply_cal(cal_id,cal_mask,cal_ref,E10_DENIED);cal_wait=0;}
     if(cal_wait&&(int32_t)(raw_serial-cal_serial)>=0){reply_cal(cal_id,cal_mask,cal_ref,E10_OK);cal_wait=0;}
-    if(cal_pending&&tx_high.head-tx_high.tail<E04_QCAP){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
+    if(cal_pending&&control_room(1u+E26_CONTROL_RESERVE)){offer(0,SW_CONTROL,cal_result,0,now);cal_pending=0;}
     ACQ_YIELD(7u);
     /* Stagger engineering reports from the eight-frame diagnostic burst. */
-    if(due(now,&next_eng,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_eng,SYNC_CLOCK/5u))engineering_packet(now);
     ACQ_YIELD(8u);
-    if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP){
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_e17,SYNC_CLOCK/5u)){
         if(fault){
             static bool edge_report;
             if(edge_report){
@@ -966,16 +976,16 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         }else e17_packet(now);
     }
     ACQ_YIELD(9u);
-    if(due(now,&next_e18,SYNC_CLOCK/5u)&&!fault&&tx_high.head-tx_high.tail<E04_QCAP)e18_packet(now);
+    if(control_room(1u+E26_CONTROL_RESERVE)&&!fault&&due(now,&next_e18,SYNC_CLOCK/5u))e18_packet(now);
     ACQ_YIELD(10u);
-    if(due(now,&next_linkdiag,SYNC_CLOCK)&&tx_high.head-tx_high.tail<E04_QCAP){
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_linkdiag,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E19_DIAG,ctl.peer,disarm_reason);
         for(unsigned i=0;i<8;++i)sw_put32(p+16+4*i,diag_rx[i]);
         sw_put32(p+48,E19_MAIN_VERSION|(E19_MAIN_CAPS<<24));sw_put32(p+52,reset_csr);
         sw_put32(p+56,disarm_ms);sw_put32(p+60,disarm_pulses);offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(11u);
-    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_timing,SYNC_CLOCK)){
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_timing,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E21_TIMING,ctl.peer,fault);
         const uint32_t words[]={late_stage,late_flags,late_count,late_frontier,late_timer,late_cycles,
             late_stage?late_comm_cycles:last_comm_cycles,work.max_comm_cycles,max_entry_lag,late_entry_lag,late_stage?late_comm_stage:last_comm_stage,run_stats.max_block_cycles};
@@ -983,7 +993,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(12u);
-    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_transport,SYNC_CLOCK)){
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_transport,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E23_TRANSPORT,ctl.peer,fault);
         const uint32_t words[]={tx_chain_starts,tx_idle_starts,tx_irq_count,tx_wire_bytes,
             work.high_peak,work.wave_peak,work.cap_peak,work.dropped[0],work.dropped[1],
@@ -992,12 +1002,12 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(16u);
-    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_limits,SYNC_CLOCK)){
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_limits,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E25_STATUS,ctl.peer,limit_store.next);
         const uint32_t words[]={limit_store.settings.energy_mj,limit_store.settings.power_dw,limit_store.settings.policy,
-            (limit_store.valid?E25_SAVE:0u)|(limit_store.next>=E25_NV_SLOTS?E25_FULL:0u),
+            (limit_store.valid?E25_SAVE:0u)|(!e26_available()?E25_FULL:0u),
             limits.limit.active,limits.limit.latched,limits.limit.unknown,
-            limits.invalid_active,limits.invalid_latched,e25_trip(&limits,limit_store.settings),0,0};
+            limits.invalid_active,limits.invalid_latched,e25_trip(&limits,limit_store.settings),pulse_queue_peak,control_deferred};
         for(unsigned k=0;k<12u;++k)sw_put32(p+16+4*k,words[k]);
         offer(0,SW_CONTROL,p,0,now);
     }
@@ -1192,8 +1202,9 @@ static void run(void){
         comm_service();
         if(save_pending&&!fault){
             stop_timers();active_adc=0;raw_valid=0;scale_mask=0;
-            bool ok=adc_stop()&&(save_pending==3?e25_save(limit_next):
-                save_pending==2?cap_save(nv_next.cap):nv_save(&nv_next));
+            bool ok=adc_stop()&&!(GPIOA->IDR&LAMP_EN_Pin)&&e26_save(
+                save_pending==3?&nv:&nv_next,save_pending==3?limit_next:limit_store.settings,
+                save_pending==3||limit_store.valid);
             if(ok&&save_pending!=3)nv=nv_next;
             save_result=ok?1u:2u;
             ctl.cmd_result=ok?E10_OK:E10_INVALID;
@@ -1204,7 +1215,7 @@ static void run(void){
             while(DWT->CYCCNT-begin<SYNC_CLOCK/4u){
                 uint32_t now=DWT->CYCCNT;last_ms=e10_clock(&clock_ms,now);
                 tx_service();link_poll();
-                if(due(now,&next_tele,SYNC_CLOCK/20u)){status_packet(now);nv_packet(now);}
+                if(control_room(2u)&&due(now,&next_tele,SYNC_CLOCK/20u)){status_packet(now);nv_packet(now);}
                 tx_service();
             }
             NVIC_SystemReset();
@@ -1255,7 +1266,7 @@ int main(void)
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){fault=S_INIT;goto done;}
-    nv_load(&nv);cap_load(&nv.cap);e25_load();e25_epoch(&limits,limit_store.settings);
+    e26_load(&nv);e25_epoch(&limits,limit_store.settings);
     e17_prepare(&iv_scale,&nv);
     MX_ADC2_Init();LL_mDelay(1);
     LL_ADC_StartCalibration(ADC2,LL_ADC_SINGLE_ENDED);t=DWT->CYCCNT;

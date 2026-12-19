@@ -5,6 +5,7 @@
  * rejects saves until deliberately erased by a maintenance operation.
  * Programming only while acquisition and lamp timers are stopped. */
 extern const uint8_t _e11_nv_start[],_e11_nv_end[];
+#define E26_NV_START 0x0800d000u
 #define E25_NV_START 0x0800d800u
 #define CAP_NV_START 0x0800e800u
 #define CAP_NV_END 0x0800f800u
@@ -21,11 +22,11 @@ static bool nv_geometry(void){
 bool e11_nv_ecc_nmi(void){
     uint32_t e=FLASH->ECCR,off=e&FLASH_ECCR_ADDR_ECC;
     if(!nv_reading||!(e&FLASH_ECCR_ECCD)||(e&FLASH_ECCR_SYSF_ECC)||
-        (RCC->CIFR&RCC_CIFR_CSSF)||off<E25_NV_START-FLASH_BASE||off>=E11_NV_END-FLASH_BASE)return false;
+        (RCC->CIFR&RCC_CIFR_CSSF)||off<E26_NV_START-FLASH_BASE||off>=E11_NV_END-FLASH_BASE)return false;
     nv_read_error=true;FLASH->ECCR=(e&FLASH_ECCR_ECCIE)|FLASH_ECCR_ECCD|FLASH_ECCR_ECCC;__DSB();return true;
 }
 static bool nv_read_words(uint32_t addr,uint32_t *words,unsigned n){
-    if(!nv_geometry()||addr<E25_NV_START||addr>E11_NV_END-n*4u)return false;
+    if(!nv_geometry()||addr<E26_NV_START||addr>E11_NV_END-n*4u)return false;
     uint32_t saved=FLASH->ACR&FLASH_ACR_DCEN;
     if(saved){FLASH->ACR&=~FLASH_ACR_DCEN;FLASH->ACR|=FLASH_ACR_DCRST;FLASH->ACR&=~FLASH_ACR_DCRST;}
     nv_read_error=(FLASH->ECCR&(FLASH_ECCR_ECCD|FLASH_ECCR_ECCC))!=0;
@@ -35,7 +36,7 @@ static bool nv_read_words(uint32_t addr,uint32_t *words,unsigned n){
         for(unsigned i=0;i<n&&!nv_read_error;++i){
             words[i]=src[i];__DSB();uint32_t e=FLASH->ECCR;
             if(e&FLASH_ECCR_ECCC){uint32_t off=e&FLASH_ECCR_ADDR_ECC;
-                if(!(e&FLASH_ECCR_SYSF_ECC)&&off>=E25_NV_START-FLASH_BASE&&off<E11_NV_END-FLASH_BASE)
+                if(!(e&FLASH_ECCR_SYSF_ECC)&&off>=E26_NV_START-FLASH_BASE&&off<E11_NV_END-FLASH_BASE)
                     FLASH->ECCR=(e&FLASH_ECCR_ECCIE)|FLASH_ECCR_ECCC;
                 nv_read_error=true;
             }
@@ -81,25 +82,6 @@ static bool nv_wait(void){
     while(FLASH->SR&FLASH_SR_BSY)if(DWT->CYCCNT-start>15000000u)return false;
     return true;
 }
-static bool nv_save(const E13Config *c){
-    E13Record r,verify;E11Record a;E13Config decoded;
-    if(!nv_geometry()||nv_slot+E13_NV_SPAN>E11_NV_SLOTS||!e13_encode(&r,c)||!nv_wait())return false;
-    for(unsigned i=0;i<E13_NV_SPAN;++i)if(!nv_read(nv_slot+i,&a)||!nv_blank(&a))return false;
-    unsigned slot=nv_slot;nv_slot+=E13_NV_SPAN;
-    bool ok=true;uint32_t mask=__get_PRIMASK();__disable_irq();
-    if(FLASH->CR&FLASH_CR_LOCK){FLASH->KEYR=0x45670123u;FLASH->KEYR=0xcdef89abu;}
-    if(FLASH->CR&FLASH_CR_LOCK)ok=false;
-    FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    for(unsigned i=0;ok&&i<E13_NV_WORDS;i+=2){
-        if(r.word[i]==UINT32_MAX&&r.word[i+1]==UINT32_MAX)continue;
-        volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)(E11_NV_START+slot*sizeof(E11Record)+i*4u);
-        FLASH->CR|=FLASH_CR_PG|FLASH_CR_EOPIE|FLASH_CR_ERRIE;*dst=r.word[i];__ISB();dst[1]=r.word[i+1];__DSB();
-        ok=nv_wait()&&!(FLASH->SR&NV_ERRORS)&&(FLASH->SR&FLASH_SR_EOP);
-        FLASH->CR&=~(FLASH_CR_PG|FLASH_CR_EOPIE|FLASH_CR_ERRIE);FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    }
-    FLASH->CR|=FLASH_CR_LOCK;NVIC_ClearPendingIRQ(FLASH_IRQn);__set_PRIMASK(mask);
-    return ok&&nv_read_span(slot,E13_NV_SPAN,verify.word)&&e13_decode(&verify,&decoded)&&!memcmp(&verify,&r,sizeof r);
-}
 /* Independent capacitor journal: each doubleword is self-validating.
  * A torn or ECC-invalid record is skipped, never programmed again.
  * No firmware erase: 512 distinct changes before maintenance is required. */
@@ -119,24 +101,4 @@ static void cap_load(uint32_t *cap){
         if(w[1]==~w[0]&&sw_cap_valid(w[0]))*cap=w[0];
     }
 }
-static bool cap_save(uint32_t cap){
-    uint32_t w[2],addr=CAP_NV_START+8u*cap_slot;
-    if(!cap_geometry()||cap_slot>=CAP_NV_SLOTS||!sw_cap_valid(cap)||!nv_wait()||
-        !nv_read_words(addr,w,2)||w[0]!=UINT32_MAX||w[1]!=UINT32_MAX)return false;
-    ++cap_slot;
-    uint32_t mask=__get_PRIMASK();__disable_irq();
-    if(FLASH->CR&FLASH_CR_LOCK){FLASH->KEYR=0x45670123u;FLASH->KEYR=0xcdef89abu;}
-    bool ok=!(FLASH->CR&FLASH_CR_LOCK);
-    if(ok){
-        FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-        FLASH->CR|=FLASH_CR_PG;
-        volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)addr;
-        *dst=cap;__ISB();dst[1]=~cap;__DSB();
-        ok=nv_wait()&&!(FLASH->SR&NV_ERRORS)&&(FLASH->SR&FLASH_SR_EOP);
-        FLASH->CR&=~FLASH_CR_PG;FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    }
-    FLASH->CR|=FLASH_CR_LOCK;NVIC_ClearPendingIRQ(FLASH_IRQn);__set_PRIMASK(mask);
-    return ok&&nv_read_words(addr,w,2)&&w[0]==cap&&w[1]==~cap;
-}
 #endif
-

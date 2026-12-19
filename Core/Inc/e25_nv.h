@@ -18,27 +18,4 @@ static void e25_load(void){
         e25_scan(&limit_store,i,ok,&r);
     }
 }
-static bool e25_save(E25Settings x){
-    E25Record r,back;unsigned slot=limit_store.next;
-    uint32_t addr=E25_NV_START+slot*sizeof r;
-    if(!e25_geometry()||slot>=E25_NV_SLOTS||!e25_record_encode(&r,x)||!nv_wait()||
-       !nv_read_words(addr,back.w,E25_NV_WORDS)||!e25_blank(&back))return false;
-    ++limit_store.next;
-    bool ok=true;uint32_t mask=__get_PRIMASK();__disable_irq();
-    if(FLASH->CR&FLASH_CR_LOCK){FLASH->KEYR=0x45670123u;FLASH->KEYR=0xcdef89abu;}
-    if(FLASH->CR&FLASH_CR_LOCK)ok=false;
-    FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    for(unsigned i=0;ok&&i<E25_NV_WORDS;i+=2){
-        volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)(addr+4u*i);
-        FLASH->CR|=FLASH_CR_PG;*dst=r.w[i];__ISB();dst[1]=r.w[i+1];__DSB();
-        ok=nv_wait()&&!(FLASH->SR&NV_ERRORS)&&(FLASH->SR&FLASH_SR_EOP);
-        FLASH->CR&=~FLASH_CR_PG;FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    }
-    FLASH->CR|=FLASH_CR_LOCK;NVIC_ClearPendingIRQ(FLASH_IRQn);__set_PRIMASK(mask);
-    E25Settings decoded;
-    ok=ok&&nv_read_words(addr,back.w,E25_NV_WORDS)&&!memcmp(&r,&back,sizeof r)&&e25_record_decode(&back,&decoded);
-    limit_store.valid=ok;
-    if(ok)limit_store.settings=decoded;
-    return ok;
-}
 #endif

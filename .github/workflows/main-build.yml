@@ -88,6 +88,10 @@ jobs:
           "$RUNNER_TEMP/test-e23-tx"
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e25_limits.c -o "$RUNNER_TEMP/test-e25"
           "$RUNNER_TEMP/test-e25"
+      - name: E26 queue arbitration and power interruption regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e26.c -o "$RUNNER_TEMP/test-e26"
+          "$RUNNER_TEMP/test-e26"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
