@@ -119,7 +119,7 @@ def main():
         'compiler': version, 'configuration': f'Independent main target flags, -{args.opt}, no LTO (ST-only complexity report omitted)',
         'flash_image_bytes': text_size + data, 'flash_region_bytes': regions['FLASH'],
         'flash_free_bytes': regions['FLASH'] - text_size - data,
-        'flash_reserved_bytes': 0, 'flash_physical_bytes': 65536,
+        'flash_reserved_bytes': 65536 - regions['FLASH'], 'flash_physical_bytes': 65536,
         'ram_data_bss_bytes': data + bss, 'ram_region_bytes': regions['RAM'],
         'ram_free_bytes': regions['RAM'] - data - bss,
         'linker_memory_usage': linked, 'warning_count': len(warnings), 'warnings': warnings,

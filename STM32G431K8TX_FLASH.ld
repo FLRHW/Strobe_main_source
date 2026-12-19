@@ -45,10 +45,13 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 32K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 62K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 58K
+  CAP_NV (r) : ORIGIN = 0x0800E800, LENGTH = 4K
   E11_NV (r) : ORIGIN = 0x0800F800, LENGTH = 2K
 }
 
+_cap_nv_start = ORIGIN(CAP_NV);
+_cap_nv_end = ORIGIN(CAP_NV) + LENGTH(CAP_NV);
 _e11_nv_start = ORIGIN(E11_NV);
 _e11_nv_end = ORIGIN(E11_NV) + LENGTH(E11_NV);
 
