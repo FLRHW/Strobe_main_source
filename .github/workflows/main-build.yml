@@ -76,6 +76,10 @@ jobs:
           gcc -Og -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -I Core/Inc tests/test_e07.c -o "$RUNNER_TEMP/test-e07"
           "$RUNNER_TEMP/test-e07"
 
+      - name: E20 bounded recovery regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e20_recovery.c -o "$RUNNER_TEMP/test-e20"
+          "$RUNNER_TEMP/test-e20"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

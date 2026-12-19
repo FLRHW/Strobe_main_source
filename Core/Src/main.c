@@ -6,6 +6,7 @@
 #pragma GCC optimize ("O2")
 #include "e13_live.h"
 #include "e19_diag.h"
+#include "e20_recovery.h"
 #include "e13_nv.h"
 #include "e15_arm.h"
 #include "e16_measure.h"
@@ -34,7 +35,8 @@ static volatile E09Apply timing;
 static E10Control ctl;
 static E10Clock clock_ms;
 static uint32_t diag_rx[8],reset_csr,disarm_reason,disarm_ms,disarm_pulses,next_linkdiag;
-static uint32_t cap_candidate,cap_since;
+static uint32_t cap_candidate,cap_since,rx_uptime;
+static E20Recovery rx_recovery;
 static uint32_t fault,link_epoch,stop_target,history_ready,raw_blocks,raw_serial;
 static uint32_t raw_mean[3],raw_minmax[3],last_raw_n,raw_valid,rx_total_errors;
 static uint32_t last_ms,metrics_id;
@@ -531,7 +533,7 @@ static void inhibit(uint32_t target){
     __set_PRIMASK(mask);
 }
 static void lose_peer(uint32_t reason){
-    ++diag_rx[D_LOSS];note_stop(reason);
+    ++diag_rx[D_LOSS];note_stop(reason);rx_recovery=(E20Recovery){0};
     if(!fault)inhibit(E10_WAIT);
     e15_exit(&arm);ctl.peer=0;ctl.last_cmd=ctl.cmd_result=ctl.cmd_op=0;
     shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
@@ -581,7 +583,7 @@ static void control_receive(const SWFrame *f){
         /* A HELLO, even from a reboot with the same token, cannot arm. */
         note_stop(D_HELLO);e15_exit(&arm);inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
         shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
-        rx_seq=(uint16_t)(f->seq+1u);last_request=DWT->CYCCNT;++link_epoch;
+        rx_recovery=(E20Recovery){0};rx_uptime=f->uptime;rx_seq=(uint16_t)(f->seq+1u);last_request=DWT->CYCCNT;++link_epoch;
         cal_pending=cal_wait=0;clear_preview();wave_n=0;eng=(E16Measure){0};eng_id=0;e17_flags=e17_previous_mean=e17_previous_n=0;return;
     }
     if(peer!=ctl.peer||fault)return;
@@ -648,20 +650,26 @@ static __attribute__((optimize("O2"))) void link_poll(void)
         SWFrame f;
         uint8_t st=sw_byte(&rx_parser,link_rx_byte(),(uint16_t)last_ms,&f);
         if(st==SW_NONE)continue;
-        if(st!=SW_OK){++diag_rx[st==SW_CRC_ERROR?D_CRC:st==SW_FRAME_ERROR?D_FRAME:D_TYPE];if(ctl.peer)lose_peer(D_WIRE);continue;}
+        if(st!=SW_OK){++diag_rx[st==SW_CRC_ERROR?D_CRC:st==SW_FRAME_ERROR?D_FRAME:D_TYPE];if(ctl.peer&&!e20_recover(&rx_recovery,last_ms,E20_WIRE,1u))lose_peer(D_WIRE);continue;}
         ++diag_rx[D_RX];
         if(e10_packet_valid(&f)&&sw_get32(f.p+4)==E10_HELLO){
             control_receive(&f);continue;
         }
         if(!ctl.peer||f.boot!=ctl.peer)continue;
-        if(f.seq!=(uint16_t)rx_seq){uint16_t d=(uint16_t)(f.seq-rx_seq);if(d<0x8000u)diag_rx[D_GAP]+=d;else ++diag_rx[D_DUP];lose_peer(D_SEQUENCE);continue;}
-        ++rx_seq;
+        if((uint32_t)(f.uptime-rx_uptime)>=0x80000000u){++diag_rx[D_DUP];lose_peer(D_SEQUENCE);continue;}
+        if(f.seq!=(uint16_t)rx_seq){
+            uint16_t d=(uint16_t)(f.seq-rx_seq);
+            if(d<0x8000u){diag_rx[D_GAP]+=d;if(!e20_recover(&rx_recovery,last_ms,E20_GAP,d)){lose_peer(D_SEQUENCE);continue;}}
+            else{++diag_rx[D_DUP];lose_peer(D_SEQUENCE);continue;}
+        }
+        rx_seq=(uint16_t)(f.seq+1u);rx_uptime=f.uptime;
         if(f.type==SW_SETTINGS){++work.rx_frames;settings_receive(&f);}
         else if(e10_packet_valid(&f))control_receive(&f);
         else {++diag_rx[D_TYPE];lose_peer(D_WIRE);}
     }
     (void)link_rx_available();
-    if(link_rx_dma_bad||link_rx_overruns||link_rx_hw_bad||link_rx_snap_bad){
+    if(link_rx_hw_bad){if(ctl.peer&&!e20_recover(&rx_recovery,last_ms,E20_UART,link_rx_hw_bad))lose_peer(D_UART);link_rx_hw_bad=0;}
+    if(link_rx_dma_bad||link_rx_overruns||link_rx_snap_bad){
         if(ctl.peer)lose_peer(D_UART);
         link_rx_stop();link_rx_start();LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_6,LL_GPIO_MODE_ALTERNATE);rx_parser=(SWParser){0};
     }
@@ -800,8 +808,9 @@ static __attribute__((optimize("O2"))) int due(uint32_t now,uint32_t *next,uint3
 static __attribute__((optimize("O2"))) void comm_service(void)
 {
     uint32_t t=DWT->CYCCNT,now=t;last_ms=e10_clock(&clock_ms,t);
-    apply_service();tx_service();link_poll();
+    apply_service();tx_service();
     if(ctl.peer&&DWT->CYCCNT-last_request>SYNC_CLOCK/2u){++diag_rx[D_TIMEOUT];lose_peer(D_HEARTBEAT);}
+    link_poll();
     if(shadow.configured[3]!=cap_candidate){cap_candidate=shadow.configured[3];cap_since=last_ms;}
     if(!fault&&!save_pending&&ctl.peer&&ctl.state==E10_INHIBITED&&!arm.calibration&&!arm.token&&!cal_wait&&!shadow.pending&&shadow.configured_id&&sw_cap_valid(cap_candidate)&&cap_candidate!=nv.cap&&cap_slot<CAP_NV_SLOTS&&last_ms-cap_since>=1500u){nv_next=nv;nv_next.cap=cap_candidate;save_pending=2;}
     if(due(now,&next_tele,SYNC_CLOCK/20u)){
