@@ -39,6 +39,10 @@ static E17Scales iv_scale;
 static E17Integral iv_pulse;
 static uint32_t e17_pulse_epoch,e17_history_epoch;
 static void e17_context(uint32_t base){(void)base;}
+/* This replay exercises classification with protection OFF; E25 policy and
+ * journal have their own native tests. */
+static void limit_power(void){}
+static void limit_next_energy(void){}
 static void capture_on_edge(EdgeEvent e){(void)e;}
 static struct {uint32_t edge_order_bad; uint64_t sum_current,sum_raw_product;} work;
 
@@ -164,4 +168,5 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-pedantic", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                     "-I", str(root / "Core/Inc"), str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
 
