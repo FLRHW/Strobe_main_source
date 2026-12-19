@@ -302,10 +302,12 @@ static __attribute__((optimize("O2"))) void tx_service(void)
     ++q->tail;
     /* No IRQ can consume the slot until all bytes/metadata are published.
        If DMA finished during encoding, launch from idle here. */
-    uint32_t mask=__get_PRIMASK();__disable_irq();
+    /* Serialize only the DMA TX IRQ; do not delay the highest-priority
+       pulse timer while programming the DMA peripheral. */
+    NVIC_DisableIRQ(DMA1_Channel3_IRQn);
     __DMB();e23_tx_publish(&tx_pipe);
     if(!tx_pipe.busy&&!tx_irq_errors){++tx_idle_starts;tx_launch();}
-    __set_PRIMASK(mask);
+    NVIC_EnableIRQ(DMA1_Channel3_IRQn);
 }
 static bool e16_pulse_payload_valid(const uint8_t *p){
     unsigned n=p[0];
@@ -888,7 +890,18 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(due(now,&next_eng,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP)engineering_packet(now);
     ACQ_YIELD(8u);
     if(due(now,&next_e17,SYNC_CLOCK/5u)&&tx_high.head-tx_high.tail<E04_QCAP){
-        if(fault)e17_fault_packet(now);else e17_packet(now);
+        if(fault){
+            static bool edge_report;
+            if(edge_report){
+                uint8_t p[64];e10_packet(p,34u,ctl.peer,fault);
+                const uint32_t words[]={timing.width_bad,timing.period_bad,timing.arr_bad,timing.stage_bad,
+                    edge.overrun,edge.scan_count_bad,pin_bad,timing.max_width_error,timing.max_period_error,
+                    edge.max_entry_cnt,edge.max_isr_cycles,width_ticks_last};
+                for(unsigned k=0;k<12u;++k)sw_put32(p+16+4*k,words[k]);
+                offer(0,SW_CONTROL,p,0,now);
+            }else e17_fault_packet(now);
+            edge_report=!edge_report;
+        }else e17_packet(now);
     }
     ACQ_YIELD(9u);
     if(due(now,&next_e18,SYNC_CLOCK/5u)&&!fault&&tx_high.head-tx_high.tail<E04_QCAP)e18_packet(now);
