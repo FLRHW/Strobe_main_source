@@ -1,3 +1,7 @@
+# E18 hardware acceptance — 2026-12-19
+
+Report `e18-run-20261219-124253.json`: HV-off automated PASS, 6 completed pulses, 6 valid IV records, 39 verified cap-power windows, 192 valid lamp-power window reports. Max block 59,799/76,800 cycles (77.86%), DMA lag 1, no edge/RX/TX/drop errors; final inhibited and pin low. Generation 2, mask 7, capacitance 5 uF, slots 9 unchanged. Main source accepted for HV-off workload only; no actual energy accuracy/protection claim. HMI manual acceptance pending: keypad renderer redraw livelock reproduced and fixed in HMI only, HOME touch spacing adjusted, COL ON notice removed, Delta glyph added; physical UI retest needed. Main source remains unchanged; no repeat of acquisition workload or Main reflash required solely for HMI-only display fix. See HMI E18_TEST.md.
+
 # E18 — approved UI checkpoint and measured lamp power (2026-12-18)
 
 Paired branch `dev2-check/e18` on Main and HMI, based on E17AB2 hardware-passed workload and HMI UI review v5. Development checkpoint; not HV-qualified. Main PA11 pulse generator, arm/calibration protocol, acquisition rate and calibration journal are unchanged. Output can physically pulse only following explicit enable; keep HV disconnected for this test.
