@@ -7,6 +7,7 @@
 #include "e13_live.h"
 #include "e19_diag.h"
 #include "e20_recovery.h"
+#include "e23_tx_pipe.h"
 #include "e13_nv.h"
 #include "e15_arm.h"
 #include "e16_measure.h"
@@ -64,10 +65,13 @@ static volatile EdgeEvent edge_queue[E04_EDGE_CAP];
 static volatile uint32_t edge_head,edge_tail,edge_peak,edge_overflow;
 static TxFrame high_store[E04_QCAP],wave_store[WAVE_QCAP],cap_store[E04_QCAP];
 static TxQueue tx_high={0,0,E04_QCAP,high_store},tx_wave={0,0,WAVE_QCAP,wave_store},tx_cap={0,0,E04_QCAP,cap_store};
-static uint8_t tx_buffer[SW_MAX_WIRE],wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYLOAD];
-static uint32_t wave_n,pulse_n,next_wave,wave_step,transmitting,tx_kind,tx_len;
+typedef struct {uint8_t data[SW_MAX_WIRE];uint8_t len,kind;} TxWire;
+static TxWire tx_wire[2];
+static E23TxPipe tx_pipe;
+static uint8_t wave_p[SW_MAX_PAYLOAD],pulse_p[SW_MAX_PAYLOAD];
+static uint32_t wave_n,pulse_n,next_wave,wave_step;
 static uint32_t wave_since,pulse_since;
-static volatile uint32_t tx_dma_done,tx_irq_errors,tx_irq_count;
+static volatile uint32_t tx_irq_errors,tx_irq_count,tx_chain_starts,tx_idle_starts,tx_wire_bytes;
 static uint32_t tx_seq,rx_seq,next_tele,next_diag,next_eng,next_e17,next_e18;
 static SWParser rx_parser;
 static E04Pulse pulse;
@@ -101,7 +105,7 @@ typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 static volatile uint16_t dma[SYNC_WORDS];
 static uint16_t mirror[SYNC_MIRROR][3];
 static volatile uint32_t frontier,active_adc;
-static uint32_t next_timing,diag_pending,last_comm_cycles,comm_stage,last_comm_stage,max_entry_lag;
+static uint32_t next_transport,next_timing,diag_pending,last_comm_cycles,comm_stage,last_comm_stage,max_entry_lag;
 static uint32_t late_stage,late_flags,late_count,late_frontier,late_timer,late_cycles,late_entry_lag,late_comm_cycles,late_comm_stage;
 static inline bool acq_ready(void){
     return active_adc&&(LL_DMA_IsActiveFlag_HT2(DMA1)||LL_DMA_IsActiveFlag_TC2(DMA1));
@@ -244,11 +248,32 @@ static int uart_start(uint32_t baud)
     return 1;
 }
 void load_rx_irq(void){link_rx_handle_irq();}
+/* IRQ and foreground call with TX DMA completion serialized. Hardware
+ * DMA TC releases the memory slot, not the last bit on the wire. No GPIO
+ * direction change: the USART can shift the trailing bytes while DMA
+ * feeds the next ordered COBS frame. */
+static inline void tx_launch(void){
+    if(!e23_tx_start(&tx_pipe))return;
+    const TxWire *w=&tx_wire[e23_tx_slot(tx_pipe.tail)];
+    __DMB();
+    LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)w->data,
+        (uint32_t)&USART1->TDR,LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
+    LL_DMA_SetDataLength(DMA1,LL_DMA_CHANNEL_3,w->len);
+    LL_DMA_EnableChannel(DMA1,LL_DMA_CHANNEL_3);
+}
 void load_tx_irq(void)
 {
-    if(LL_DMA_IsActiveFlag_TE3(DMA1))++tx_irq_errors;
-    if(LL_DMA_IsActiveFlag_TC3(DMA1)){++tx_irq_count;tx_dma_done=1;}
+    uint32_t te=LL_DMA_IsActiveFlag_TE3(DMA1),tc=LL_DMA_IsActiveFlag_TC3(DMA1);
     LL_DMA_ClearFlag_GI3(DMA1);
+    if(te){++tx_irq_errors;LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);return;}
+    if(tc){
+        LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
+        if(!tx_pipe.busy){++tx_irq_errors;return;}
+        const TxWire *w=&tx_wire[e23_tx_slot(tx_pipe.tail)];
+        ++tx_irq_count;++work.sent[w->kind];tx_wire_bytes+=w->len;
+        (void)e23_tx_complete(&tx_pipe);
+        if(tx_pipe.head!=tx_pipe.tail){++tx_chain_starts;tx_launch();}
+    }
 }
 static void uart_stop(void)
 {
@@ -260,32 +285,27 @@ static void uart_stop(void)
 }
 static __attribute__((optimize("O2"))) void tx_service(void)
 {
-    if(transmitting) {
-        if(!tx_dma_done || !LL_USART_IsActiveFlag_TC(USART1))return;
-        LL_DMA_DisableChannel(DMA1,LL_DMA_CHANNEL_3);
-        ++work.sent[tx_kind];work.tx_bytes+=tx_len;transmitting=0;
-    }
-    /* A capture pair is bursty; pace at most one 126-byte capture
-       frame per 15 ms, smoothing capture bursts within 1 Mbaud capacity. */
+    if(tx_irq_errors||!e23_tx_room(&tx_pipe))return;
+    /* Existing priority and capture pacing are retained. Only one frame
+       is encoded per call; one additional wire slot can be staged. */
     uint32_t now=DWT->CYCCNT;
     TxQueue *q=tx_high.head!=tx_high.tail?&tx_high:
         tx_cap.head!=tx_cap.tail&&(int32_t)(now-cap_next_tx)>=0?&tx_cap:&tx_wave;
     if(q->head==q->tail)return;
     TxFrame *f=&q->q[q->tail&(q->capacity-1u)];
-    tx_kind=f->kind;
-    /* Sequence and envelope uptime assigned in actual transmission order. */
-    tx_len=sw_encode(f->type,(uint16_t)tx_seq++,last_ms,
-                     E10_MAIN_BOOT,f->data,tx_buffer);
-    if(!tx_len){++tx_irq_errors;return;}
-    /* Receiver independently validates CRC, sequence, lengths and ordered digest. */
+    TxWire *w=&tx_wire[e23_tx_slot(tx_pipe.head)];
+    w->kind=f->kind;
+    w->len=sw_encode(f->type,(uint16_t)tx_seq++,last_ms,E10_MAIN_BOOT,f->data,w->data);
+    if(!w->len){++tx_irq_errors;return;}
     work.link_hash=link_hash(work.link_hash,f->type,f->data);
     if(q==&tx_cap)cap_next_tx=now+3u*SYNC_CLOCK/200u;
     ++q->tail;
-    tx_dma_done=0;LL_DMA_ClearFlag_GI3(DMA1);LL_USART_ClearFlag_TC(USART1);
-    LL_DMA_ConfigAddresses(DMA1,LL_DMA_CHANNEL_3,(uint32_t)tx_buffer,
-        (uint32_t)&USART1->TDR,LL_DMA_DIRECTION_MEMORY_TO_PERIPH);
-    LL_DMA_SetDataLength(DMA1,LL_DMA_CHANNEL_3,tx_len);
-    transmitting=1;LL_DMA_EnableChannel(DMA1,LL_DMA_CHANNEL_3);
+    /* No IRQ can consume the slot until all bytes/metadata are published.
+       If DMA finished during encoding, launch from idle here. */
+    uint32_t mask=__get_PRIMASK();__disable_irq();
+    __DMB();e23_tx_publish(&tx_pipe);
+    if(!tx_pipe.busy&&!tx_irq_errors){++tx_idle_starts;tx_launch();}
+    __set_PRIMASK(mask);
 }
 static bool e16_pulse_payload_valid(const uint8_t *p){
     unsigned n=p[0];
@@ -888,6 +908,15 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(12u);
+    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_transport,SYNC_CLOCK)){
+        uint8_t p[64];e10_packet(p,E23_TRANSPORT,ctl.peer,fault);
+        const uint32_t words[]={tx_chain_starts,tx_idle_starts,tx_irq_count,tx_wire_bytes,
+            work.high_peak,work.wave_peak,work.cap_peak,work.dropped[0],work.dropped[1],
+            work.dropped[2],work.dropped[3],tx_pipe.head-tx_pipe.tail};
+        for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
+        offer(0,SW_CONTROL,p,0,now);
+    }
+    ACQ_YIELD(16u);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     ACQ_YIELD(13u);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
@@ -1063,7 +1092,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
+    next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     for(;;){
         if(!fault){
