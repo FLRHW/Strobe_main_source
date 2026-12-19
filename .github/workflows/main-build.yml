@@ -86,6 +86,8 @@ jobs:
           "$RUNNER_TEMP/test-e23"
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e23_tx_pipe.c -o "$RUNNER_TEMP/test-e23-tx"
           "$RUNNER_TEMP/test-e23-tx"
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e25_limits.c -o "$RUNNER_TEMP/test-e25"
+          "$RUNNER_TEMP/test-e25"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

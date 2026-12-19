@@ -9,6 +9,7 @@
 #include "e20_recovery.h"
 #include "e23_tx_pipe.h"
 #include "e13_nv.h"
+#include "e25_nv.h"
 #include "e15_arm.h"
 #include "e16_measure.h"
 #include "e17_measure.h"
@@ -55,6 +56,11 @@ static volatile uint32_t pin_hi_seen,pin_lo_seen,pin_bad;
 static void clear_preview(void){zero_mask=preview_mask=preview_id=0;memset(candidate,0,sizeof candidate);izero=ihigh=iref=0;}
 
 static void inhibit(uint32_t target);
+static void note_stop(uint32_t reason);
+static E25Runtime limits;
+static E25Settings limit_next;
+static uint32_t next_limits;
+static bool limit_owner;
 static void stop_timers(void);
 static void pulse_start(void);
 static volatile uint32_t stop_requested;
@@ -94,6 +100,7 @@ static void e17_context(uint32_t base){
         residual=(E17History){0};
         e17_reset(&rolling,base,id&&ctl.peer?e17_window(shadow.configured[1]):0);
         ++e17_history_epoch;
+        e25_epoch(&limits,limit_store.settings);
     }
 }
 static uint32_t e17_pulse_epoch;
@@ -361,6 +368,37 @@ static __attribute__((optimize("O2"))) void wave_add(uint32_t seq,const uint16_t
     ++wave_n;++work.wave_samples;
     if(wave_n==E05_WAVE_N)wave_flush(DWT->CYCCNT);
 }
+/* Limit decisions are made on the existing delayed measurement path.
+ * An inhibit prevents new rising edges; a high interval already in progress
+ * ends naturally. This is not a hardware over-current/collector cutoff. */
+static inline void limit_react(void){
+    if(e25_trip(&limits,limit_store.settings)&&(ctl.state==E10_RUNNING||ctl.state==E10_ARMED)){
+        note_stop(D_LIMIT);inhibit(E10_INHIBITED);
+    }
+}
+static inline void limit_power(void){
+    E25Settings x=limit_store.settings;
+    if(!x.power_dw||!limits.new_pulse||!rolling.ready)return;
+    bool ok=e17_config&&e17_config==shadow.configured_id&&!shadow.pending&&
+        nv.generation&&shadow.configured[3]==nv.cap;
+    bool cap_ok=ok&&(nv.mask&1u)&&!rolling.bad&&!rolling.overflow;
+    bool lamp_ok=ok&&iv_scale.valid&&!rolling.lamp_bad&&!rolling.overflow;
+    e25_power(&limits,x,true,(E23Value){cap_ok?e17_power(&rolling):0,cap_ok},
+                              (E23Value){lamp_ok?e18_lamp_power(&rolling):0,lamp_ok});
+    limit_react();
+}
+static inline void limit_next_energy(void){
+    E25Settings x=limit_store.settings;
+    if(!x.energy_mj||!residual.n||outen||pulse_active||edge_tail!=edge_head||!history_ready||
+       ctl.state!=E10_RUNNING||shadow.pending||e17_config!=shadow.configured_id)return;
+    /* Latest copied bus sample, not an instantaneous sample at the rising
+       edge. Prediction is advisory between pulses, with no first-pulse claim. */
+    uint16_t bus=e17_voltage(&iv_scale.voltage[0],mirror[(frontier-1u)&(SYNC_MIRROR-1u)][0]);
+    uint32_t next=0;
+    bool valid=bus!=E17_INVALID&&e17_predict(&residual,nv.cap,bus,&next);
+    e25_prediction(&limits,x,(E23Value){next,valid});
+    limit_react();
+}
 static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
 {
     ++work.pulses_measured;
@@ -387,6 +425,13 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     if((eng.flags&E16_ENERGY)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
     else residual=(E17History){0};
     e17_push(&rolling,boundary,&eng,(e17_flags&E17_IV)!=0,e17_iv_mj);
+    if(limit_store.settings.energy_mj||limit_store.settings.power_dw){
+        bool same=cap_ok&&e17_pulse_epoch==e17_history_epoch;
+        e25_pulse(&limits,limit_store.settings,
+            (E23Value){eng.energy_mj,same&&(eng.flags&E16_ENERGY)!=0},
+            (E23Value){e17_iv_mj,same&&(e17_flags&E17_IV)!=0});
+        limit_react();limit_power();
+    }
     /* Sampled maximum over the whole classified on-window (no blanking yet);
      * off sample at falling boundary +3, same timing convention as BUS POST.
      * Advisory only, never connected to the output-control path. */
@@ -506,7 +551,10 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
         i=stop;
     }
     e16_advance(&energy_window,end);
+    uint32_t old_n=rolling.n,old_ready=rolling.ready;
     e17_roll(&rolling,end);
+    if(old_n!=rolling.n||old_ready!=rolling.ready)limit_power();
+    limit_next_energy();
 }
 /* Publish configured ACK only once the timer ISR has activated the staged
  * plan, or after confirming a metadata-only transaction leaves it unchanged. */
@@ -565,7 +613,7 @@ static void inhibit(uint32_t target){
     __set_PRIMASK(mask);
 }
 static void lose_peer(uint32_t reason){
-    ++diag_rx[D_LOSS];note_stop(reason);rx_recovery=(E20Recovery){0};
+    ++diag_rx[D_LOSS];limit_owner=false;note_stop(reason);rx_recovery=(E20Recovery){0};
     if(!fault)inhibit(E10_WAIT);
     e15_exit(&arm);ctl.peer=0;ctl.last_cmd=ctl.cmd_result=ctl.cmd_op=0;
     shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
@@ -613,7 +661,7 @@ static void control_receive(const SWFrame *f){
         if(!e05_zero(p+16,48))return;
         if(fault)return;
         /* A HELLO, even from a reboot with the same token, cannot arm. */
-        note_stop(D_HELLO);e15_exit(&arm);inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
+        limit_owner=false;note_stop(D_HELLO);e15_exit(&arm);inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
         shadow=(SWRequest)SW_REQUEST_INITIAL;pending_plan=applied_id=0;
         rx_recovery=(E20Recovery){0};rx_uptime=f->uptime;rx_seq=(uint16_t)(f->seq+1u);last_request=DWT->CYCCNT;++link_epoch;
         cal_pending=cal_wait=0;clear_preview();wave_n=0;eng=(E16Measure){0};eng_id=0;e17_flags=e17_previous_mean=e17_previous_n=0;return;
@@ -625,7 +673,7 @@ static void control_receive(const SWFrame *f){
     }
     if(!e10_after(id,ctl.last_cmd))return;
     uint32_t status=E10_DENIED;
-    bool ready=history_ready&&raw_valid&&!cal_wait&&shadow.configured[3]==nv.cap&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending);
+    bool ready=history_ready&&raw_valid&&!cal_wait&&e25_can_arm(limit_store.settings,limit_store.valid,iv_scale.valid)&&(limit_owner||!e25_enabled(limit_store.settings))&&shadow.configured[3]==nv.cap&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending);
     if(op==E15_ARM_PREP){
         if(e05_zero(p+20,44)&&e15_prepare(&arm,peer,arg,id,last_ms,ready))status=E10_OK;
         else e15_revoke(&arm);
@@ -654,6 +702,20 @@ static void control_receive(const SWFrame *f){
             cal_wait=1;cal_id=id;cal_mask=arg;cal_ref=mv;cal_serial=raw_serial+2u;
             memset(cal_result,0,sizeof cal_result);
         }else reply_cal(id,arg,mv,status);
+    }else if(op==E25_SYNC){
+        E25Settings x=e25_unpack(arg,sw_get32(p+20));
+        limit_owner=e05_zero(p+24,40)&&limit_store.valid&&e25_equal(x,limit_store.settings);
+        if(limit_owner)status=E10_OK;
+    }else if(op==E25_CONFIG){
+        e15_revoke(&arm);
+        E25Settings x=e25_unpack(arg,sw_get32(p+20));
+        if(!e05_zero(p+24,40)||!e25_settings_valid(x))status=E10_INVALID;
+        else if(ctl.state==E10_INHIBITED&&!cal_wait&&!arm.calibration&&!shadow.pending&&shadow.configured_id){
+            if(limit_store.valid&&e25_equal(x,limit_store.settings))status=E10_OK;
+            else if(limit_store.next<E25_NV_SLOTS){limit_owner=false;limit_next=x;save_pending=3;status=E10_OK;}
+        }
+    }else if(op==E25_ACK){
+        if(e05_zero(p+20,44)&&arg&&!(arg&~E25_ALL)){e25_ack(&limits,(uint8_t)arg);status=E10_OK;}
     }else if(op==E11_CAL_SAVE||op==E11_CAP_SAVE){
         e15_revoke(&arm);save_result=0;
         uint32_t token=sw_get32(p+20);
@@ -930,6 +992,16 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(16u);
+    if(tx_high.head-tx_high.tail<E04_QCAP&&due(now,&next_limits,SYNC_CLOCK)){
+        uint8_t p[64];e10_packet(p,E25_STATUS,ctl.peer,limit_store.next);
+        const uint32_t words[]={limit_store.settings.energy_mj,limit_store.settings.power_dw,limit_store.settings.policy,
+            (limit_store.valid?E25_SAVE:0u)|(limit_store.next>=E25_NV_SLOTS?E25_FULL:0u),
+            limits.limit.active,limits.limit.latched,limits.limit.unknown,
+            limits.invalid_active,limits.invalid_latched,e25_trip(&limits,limit_store.settings),0,0};
+        for(unsigned k=0;k<12u;++k)sw_put32(p+16+4*k,words[k]);
+        offer(0,SW_CONTROL,p,0,now);
+    }
+    ACQ_YIELD(17u);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     ACQ_YIELD(13u);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
@@ -1105,7 +1177,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
+    next_limits=last+7u*SYNC_CLOCK/8u;next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     for(;;){
         if(!fault){
@@ -1120,8 +1192,9 @@ static void run(void){
         comm_service();
         if(save_pending&&!fault){
             stop_timers();active_adc=0;raw_valid=0;scale_mask=0;
-            bool ok=adc_stop()&&(save_pending==2?cap_save(nv_next.cap):nv_save(&nv_next));
-            if(ok)nv=nv_next;
+            bool ok=adc_stop()&&(save_pending==3?e25_save(limit_next):
+                save_pending==2?cap_save(nv_next.cap):nv_save(&nv_next));
+            if(ok&&save_pending!=3)nv=nv_next;
             save_result=ok?1u:2u;
             ctl.cmd_result=ok?E10_OK:E10_INVALID;
             uint32_t begin=DWT->CYCCNT;
@@ -1147,6 +1220,7 @@ static void run(void){
             /* Same initial TIM2 setup as E09; no force-update during RUNNING. */
             TIM2->CR1=0;TIM2->ARR=low_arr;TIM2->CNT=low_arr;TIM2->SR=0;
             residual=(E17History){0};++e17_history_epoch;
+            e25_epoch(&limits,limit_store.settings);
             stop_requested=finished=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
             ctl.state=E10_RUNNING;++timing.changes;pulse_start();
         }
@@ -1181,7 +1255,7 @@ int main(void)
     uint32_t t=DWT->CYCCNT;
     for(volatile unsigned i=0;i<100u;++i){}
     if(DWT->CYCCNT==t){fault=S_INIT;goto done;}
-    nv_load(&nv);cap_load(&nv.cap);
+    nv_load(&nv);cap_load(&nv.cap);e25_load();e25_epoch(&limits,limit_store.settings);
     e17_prepare(&iv_scale,&nv);
     MX_ADC2_Init();LL_mDelay(1);
     LL_ADC_StartCalibration(ADC2,LL_ADC_SINGLE_ENDED);t=DWT->CYCCNT;

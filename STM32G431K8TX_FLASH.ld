@@ -45,11 +45,14 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 32K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 58K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 54K
+  LIMIT_NV (r) : ORIGIN = 0x0800D800, LENGTH = 4K
   CAP_NV (r) : ORIGIN = 0x0800E800, LENGTH = 4K
   E11_NV (r) : ORIGIN = 0x0800F800, LENGTH = 2K
 }
 
+_limit_nv_start = ORIGIN(LIMIT_NV);
+_limit_nv_end = ORIGIN(LIMIT_NV) + LENGTH(LIMIT_NV);
 _cap_nv_start = ORIGIN(CAP_NV);
 _cap_nv_end = ORIGIN(CAP_NV) + LENGTH(CAP_NV);
 _e11_nv_start = ORIGIN(E11_NV);
@@ -192,4 +195,5 @@ SECTIONS
 
   .ARM.attributes 0 : { *(.ARM.attributes) }
 }
+
 
