@@ -1,3 +1,7 @@
+## E30 collector C2 bench result — 2026-12-28
+
+Owner reports LIMIT: VCOL ON alternates unavailable and 1.8 V; OFF 15.5–15.7 V; MAX COL ON active, repeated pulses continue. Scope screenshot image(20261228-174437).png shows LAMP_EN approximately 107 us (100 us/div), consistent with 100 us blanking followed by cutoff. Collector turn-off spike clips at selected 5 V/div, so ADC sampled peak accuracy not established. LIMIT reaction PASS for low-voltage behavior; ON observation recovery partial, not guaranteed for short postblank sample window. No relaxation of validity criteria; investigate if warranted. C3 and insufficient-window test pending.
+
 ## E30 collector C1 bench result — 2026-12-28
 
 Owner reports C1 WARN: VCOL ON 1.8–2.0 V, OFF 2.5–2.8 V, MAX COL ON active, repeated pulses continue. Scope screenshot image(20261228-174118).png shows LAMP_EN ~1 ms (100 us/div), matching requested width, and collector plateau ~2 V (5 V/div). Narrow turn-off transient visibly larger than displayed sampled OFF; no quantitative peak accuracy validated. C1 advisory-only reaction PASS in low-voltage setup. C2 LIMIT, C3 DISARM, insufficient-window test pending. No firmware changes.
