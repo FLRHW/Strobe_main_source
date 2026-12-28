@@ -184,9 +184,9 @@ static inline void col_begin(void){
     if(!limit_store.settings.col_dv)return;
     col_result=COL_NO_WINDOW;
     if(!e29_window(high_arr,limit_store.settings.blank_us))return;
-    col_result=COL_INVALID;
     uint32_t tick=TIM2->CNT+e29_gate_tick(limit_store.settings.blank_us);
     if(tick>=high_arr-150u)return;
+    col_result=COL_INVALID;
     TIM2->CCR1=tick;TIM2->SR=~TIM_SR_CC1IF;TIM2->DIER|=TIM_DIER_CC1IE;
 }
 static inline void col_complete(void){
@@ -505,12 +505,12 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
             (E23Value){e17_iv_mj,same&&(e17_flags&E17_IV)!=0});
         limit_react();limit_power();
     }
-    /* Sampled maximum over the whole classified on-window (no blanking yet);
-     * off sample at falling boundary +3, same timing convention as BUS POST.
-     * Advisory only, never connected to the output-control path. */
+    /* Displayed maximum after blanking and acquisition guard. The actual
+     * fast cutoff uses ADC2 watchdog, not this delayed block calculation.
+     * Off sample remains falling boundary +3, like BUS POST. */
     e18_col_flags=e18_col_on=e18_col_off=0;
     if(n&&(nv.mask&4u)){
-        uint16_t on=limit_store.settings.blank_us?
+        uint16_t on=(limit_store.settings.blank_us||limit_store.settings.col_dv)?
             (col_n_blanked?e17_voltage(&iv_scale.voltage[1],col_peak_blanked):E17_INVALID):
             e17_voltage(&iv_scale.voltage[1],pulse.col_peak);
         uint16_t off=e17_voltage(&iv_scale.voltage[1],mirror[(boundary+3u)&(SYNC_MIRROR-1u)][2]);
@@ -614,7 +614,7 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
             ++edge_tail;
         }
         if(pulse_active){
-            if(limit_store.settings.blank_us){
+            if(limit_store.settings.blank_us||limit_store.settings.col_dv){
                 uint32_t skip=(limit_store.settings.blank_us+1u)/2u+2u;
                 uint32_t start=i;
                 if(i-pulse_first_scan<skip){uint32_t d=skip-(i-pulse_first_scan);start+=d<stop-i?d:stop-i;}

@@ -20,14 +20,18 @@ harness = r'''
 #include "e13_live.h"
 #include "e16_measure.h"
 #include "e17_measure.h"
+#include "e29_collector.h"
 static E10Control ctl={.peer=1};
 
 #define __DMB() ((void)0)
-typedef struct {uint32_t boundary,rising;} EdgeEvent;
+typedef struct {uint32_t boundary,rising,col;} EdgeEvent;
 static EdgeEvent edge_queue[E04_EDGE_CAP];
 static uint32_t edge_head,edge_tail, pulse_active,next_wave,wave_step;
 static uint16_t mirror[SYNC_MIRROR][3];
 static E04Pulse pulse;
+static E25Runtime limits;
+static struct {E25Settings settings;} limit_store;
+static uint32_t col_peak_blanked,col_n_blanked,pulse_col_result;
 static uint32_t pulse_first_scan;
 static uint16_t pulse_pre;
 static uint32_t pulse_config,pulse_accepted;
@@ -47,7 +51,7 @@ static void capture_on_edge(EdgeEvent e){(void)e;}
 static struct {uint32_t edge_order_bad; uint64_t sum_current,sum_raw_product;} work;
 
 typedef struct {
-    uint32_t kind,seq,v0,v1,v2,first_scan;
+    uint32_t kind,seq,v0,v1,v2,first_scan,col_peak,col_n,col_result;
     E04Pulse p;
     uint64_t current,product;
     uint16_t pre,post;
@@ -63,7 +67,7 @@ static void wave_add(uint32_t seq,const uint16_t *v){
 static void pulse_finish(uint32_t boundary){
     assert(pulse_config==1 && pulse_accepted==1);
     assert(logn<1024u);
-    logbuf[logn++]=(Log){.kind=2,.p=pulse,.first_scan=pulse_first_scan,.pre=pulse_pre,.post=mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],.current=work.sum_current,.product=work.sum_raw_product,.iv=iv_pulse};
+    logbuf[logn++]=(Log){.kind=2,.p=pulse,.first_scan=pulse_first_scan,.pre=pulse_pre,.post=mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],.current=work.sum_current,.product=work.sum_raw_product,.iv=iv_pulse,.col_peak=col_peak_blanked,.col_n=col_n_blanked,.col_result=pulse_col_result};
 }
 ''' + body + r'''
 static void reference(uint32_t base){
@@ -78,9 +82,9 @@ static void reference(uint32_t base){
                 pulse_pre=mirror[(e.boundary-3u)&(SYNC_MIRROR-1u)][0];
                 pulse_config=shadow.pending?0:shadow.configured_id;pulse_accepted=timing.accepted;
                 iv_pulse=(E17Integral){0};e17_pulse_epoch=e17_history_epoch;
-                pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;
+                pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;col_peak_blanked=col_n_blanked=0;
             }else{
-                if(!pulse_active)++work.edge_order_bad;else pulse_finish(e.boundary);
+                if(!pulse_active)++work.edge_order_bad;else {pulse_col_result=e.col;e29_observation(&limits,limit_store.settings,e.col);pulse_finish(e.boundary);}
                 pulse_active=0;
             }
             ++edge_tail;
@@ -88,6 +92,10 @@ static void reference(uint32_t base){
         const uint16_t *v=mirror[i&(SYNC_MIRROR-1u)];
         if(pulse_active){
             uint32_t vb=v[0],ic=v[1],vc=v[2];
+            if((limit_store.settings.blank_us||limit_store.settings.col_dv)&&i-pulse_first_scan>=(limit_store.settings.blank_us+1u)/2u+2u){
+                if(vc>col_peak_blanked)col_peak_blanked=vc;
+                ++col_n_blanked;
+            }
             ++iv_pulse.n;
             if(vb>iv_scale.voltage[0].hi||vc>iv_scale.voltage[1].hi||ic>=4095u)++iv_pulse.bad;
             else{
@@ -111,10 +119,10 @@ static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
     static const uint32_t boundaries[]={3,5,25,27,256,512,515,1024,1025,1536,1600,1602,1700,3000};
     edge_head=edge_tail=UINT32_MAX-7u;
     for(unsigned i=0;i<sizeof boundaries/sizeof boundaries[0];++i){
-        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u};
+        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u,COL_OFF};
         ++edge_head;
     }
-    pulse_active=logn=0;next_wave=origin;wave_step=step;
+    pulse_active=logn=col_peak_blanked=col_n_blanked=pulse_col_result=0;next_wave=origin;wave_step=step;
     energy_window=(E16Window){.start=origin};e17_reset(&rolling,origin,500000u);memset(mirror,0,sizeof mirror);
     memset(&pulse,0,sizeof pulse);memset(&work,0,sizeof work);
     for(uint32_t base=0;base<4096;base+=SYNC_HALF){
@@ -135,6 +143,8 @@ int main(void){
     assert(e13_add(&c.fit[1],0,0)&&e13_add(&c.fit[1],3900000,800000));
     e17_prepare(&iv_scale,&c);
     const uint32_t steps[]={0,25,50,1000,7};
+    const uint32_t blanks[]={0,1,20,999999};
+    for(unsigned b=0;b<4;++b){limit_store.settings.blank_us=blanks[b];
     for(unsigned wrap=0;wrap<2;++wrap){
     uint32_t origin=wrap?UINT32_MAX-2047u:0u;
     for(unsigned s=0;s<sizeof steps/sizeof steps[0];++s){
@@ -151,12 +161,14 @@ int main(void){
                 assert(a->p.n==b->p.n&&a->p.ipeak==b->p.ipeak&&a->p.bus_first==b->p.bus_first);
                 assert(a->p.bus_last==b->p.bus_last&&a->p.bus_min==b->p.bus_min&&a->p.col_peak==b->p.col_peak);
                 assert(a->iv.sum==b->iv.sum&&a->iv.n==b->iv.n&&a->iv.bad==b->iv.bad&&a->iv.neg==b->iv.neg);
+                assert(a->col_peak==b->col_peak&&a->col_n==b->col_n&&a->col_result==b->col_result);
                 assert(a->current==b->current&&a->product==b->product&&a->first_scan==b->first_scan&&a->pre==b->pre&&a->post==b->post);
             }
         }
     }
     }
-    puts("E17 actual work_block replay matches per-scan reference, including scan index rollover");
+    }
+    puts("E29 actual work_block replay matches per-scan reference, including blanking and scan index rollover");
     return 0;
 }
 '''
