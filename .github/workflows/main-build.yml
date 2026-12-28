@@ -100,6 +100,10 @@ jobs:
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/e28_journal_dump.c -o "$RUNNER_TEMP/test-e28"
           "$RUNNER_TEMP/test-e28" --self-test
+      - name: E29 collector threshold and journal regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e29_collector.c -o "$RUNNER_TEMP/test-e29"
+          "$RUNNER_TEMP/test-e29"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

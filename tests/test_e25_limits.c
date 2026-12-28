@@ -3,13 +3,13 @@
 #include "e25_limits.h"
 
 int main(void){
-    E25Settings x={20000,500,3};E25Runtime r={0};
+    E25Settings x={20000,500,3,0,0};E25Runtime r={0};
     E23Value cap={10000,true},lamp={21000,true},missing={0};
     assert(e25_settings_valid(x)&&e25_equal(x,e25_unpack(x.energy_mj,e25_pack(x))));
-    assert(!e25_settings_valid((E25Settings){9999100,0,0}));
-    assert(!e25_settings_valid((E25Settings){123,0,0}));
-    assert(!e25_settings_valid((E25Settings){100,100000,0}));
-    assert(!e25_settings_valid((E25Settings){100,0,4}));
+    assert(!e25_settings_valid((E25Settings){9999100,0,0,0,0}));
+    assert(!e25_settings_valid((E25Settings){123,0,0,0,0}));
+    assert(!e25_settings_valid((E25Settings){100,100000,0,0,0}));
+    assert(!e25_settings_valid((E25Settings){100,0,8,0,0}));
     assert(e25_can_arm(x,true,true)&&!e25_can_arm(x,false,true)&&!e25_can_arm(x,true,false));
     e25_epoch(&r,x);
     e25_prediction(&r,x,missing);assert(!e25_trip(&r,x));
@@ -52,7 +52,7 @@ int main(void){
     }
     e25_scan(&j,2,false,&blank);assert(!j.valid&&j.next==3&&e25_equal(j.settings,x));
     e25_scan(&j,3,true,&blank);assert(!j.valid);
-    assert(e25_record_encode(&b,(E25Settings){100,10,0}));
+    assert(e25_record_encode(&b,(E25Settings){100,10,0,0,0}));
     e25_scan(&j,4,true,&b);assert(j.valid&&j.next==5&&j.settings.energy_mj==100);
     puts("E25 runtime policy, rearm/ack, invalid measurement, journal/torn record PASS");
 }

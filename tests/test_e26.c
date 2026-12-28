@@ -24,7 +24,7 @@ static bool wr(void *v,unsigned p,unsigned s,const E26Record *r){
     return true;
 }
 static E26Snapshot snapshot(unsigned cap){
-    E26Snapshot x={.config={.cap=cap},.limits={10000,500,3},.valid=true};
+    E26Snapshot x={.config={.cap=cap},.limits={10000,500,3,0,0},.valid=true};
     return x;
 }
 static void interruptions(Flash old,unsigned oldcap,unsigned target){

@@ -21,15 +21,15 @@ static inline bool e26_encode(E26Record *r,const E26Snapshot *x){
     if(!e13_encode(&cal,&c))return false;
     r->w[0]=E26_MAGIC;r->w[1]=x->seq;
     memcpy(r->w+2,cal.word,sizeof cal);
-    r->w[34]=x->limits.energy_mj;r->w[35]=x->limits.power_dw;r->w[36]=x->limits.policy;
-    r->w[37]=(x->valid?1u:0u)|(x->config.generation?2u:0u);
+    r->w[34]=x->limits.energy_mj;r->w[35]=x->limits.power_dw;r->w[36]=x->limits.policy|(x->limits.col_dv<<3);
+    r->w[37]=(x->valid?1u:0u)|(x->config.generation?2u:0u)|(x->limits.blank_us<<2);
     r->w[38]=e11_crc(r->w,38);r->w[39]=E26_COMMIT;return true;
 }
 static inline bool e26_decode(const E26Record *r,E26Snapshot *x){
     if(r->w[0]!=E26_MAGIC||!r->w[1]||r->w[39]!=E26_COMMIT||
-       r->w[38]!=e11_crc(r->w,38)||(r->w[37]&~3u))return false;
+       r->w[38]!=e11_crc(r->w,38))return false;
     E13Record cal;memcpy(cal.word,r->w+2,sizeof cal);
-    E26Snapshot t={.seq=r->w[1],.limits={r->w[34],r->w[35],r->w[36]},.valid=(r->w[37]&1u)!=0};
+    E26Snapshot t={.seq=r->w[1],.limits={r->w[34],r->w[35],r->w[36]&7u,r->w[36]>>3,r->w[37]>>2},.valid=(r->w[37]&1u)!=0};
     if(!e13_decode(&cal,&t.config)||!e25_settings_valid(t.limits))return false;
     if(!(r->w[37]&2u)){if(t.config.generation!=1u||t.config.mask)return false;t.config.generation=0;}
     *x=t;return true;

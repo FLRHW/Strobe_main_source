@@ -35,7 +35,7 @@ static bool summarise(void){
 int main(int argc,char **argv){
     if(argc==2&&!strcmp(argv[1],"--self-test")){
         memset(pages,0xff,sizeof pages);
-        E26Snapshot x={.seq=12,.config={.cap=5},.limits={10000,1000,0},.valid=true};
+        E26Snapshot x={.seq=12,.config={.cap=5},.limits={10000,1000,0,0,0},.valid=true};
         E26Record r;assert(e26_encode(&r,&x));memcpy(pages+11*sizeof r,&r,sizeof r);
         x.seq=13;assert(e26_encode(&r,&x));memcpy(pages+2048,&r,sizeof r);
         x.seq=14;assert(e26_encode(&r,&x));memcpy(pages+2048+sizeof r,&r,8); /* torn */
