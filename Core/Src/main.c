@@ -687,7 +687,7 @@ static __attribute__((optimize("O2"))) void apply_service(void){
 }
 /* Request parsing + plan calculation are outside the critical section.
  * Only a complete plan is published, at a rising boundary. */
-static void settings_receive(SWFrame *f){
+static __attribute__((optimize("Os"))) void settings_receive(SWFrame *f){
     ++timing.requests;
     if(!ctl.peer||fault||save_pending)return;
     for(unsigned retry=0;retry<3u;++retry){
@@ -738,7 +738,7 @@ static void lose_peer(uint32_t reason){
     cal_pending=cal_wait=0;clear_preview();wave_n=0;eng=(E16Measure){0};eng_id=0;e17_flags=e17_previous_mean=e17_previous_n=0;
     ++rx_total_errors;
 }
-static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
+static __attribute__((optimize("Os"))) void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
     e10_packet(cal_result,E10_CAL_RESULT,ctl.peer,id);sw_put32(cal_result+16,status);
     sw_put32(cal_result+20,mask);sw_put32(cal_result+24,ref);
     if(status==E10_OK){
@@ -771,7 +771,7 @@ static void reply_cal(uint32_t id,uint32_t mask,uint32_t ref,uint32_t status){
     }
     cal_pending=1;
 }
-static void control_receive(const SWFrame *f){
+static __attribute__((optimize("Os"))) void control_receive(const SWFrame *f){
     const uint8_t *p=f->p;
     uint32_t op=sw_get32(p+4),peer=sw_get32(p+8),id=sw_get32(p+12),arg=sw_get32(p+16);
     if(!peer||peer!=f->boot||!id||save_pending)return;
@@ -888,28 +888,28 @@ static __attribute__((optimize("O2"))) void link_poll(void)
     }
     work.link_rx_peak=link_rx_peak;
 }
-static void status_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void status_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_STATUS,ctl.peer,ctl.last_cmd);
     const uint32_t words[]={ctl.state,ctl.cmd_result,ctl.cmd_op,shadow.configured_id,shadow.pending,fault,
         frontier,work.pulses_measured,edge.rises,edge.falls,(GPIOA->IDR&LAMP_EN_Pin)==0,(link_epoch&0x3fffffffu)|(arm.calibration?0x40000000u:0u)|(arm.token?0x80000000u:0u)};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void raw_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void raw_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_RAW,ctl.peer,raw_serial);
     const uint32_t words[]={last_raw_n,raw_mean[0],raw_mean[1],raw_mean[2],raw_minmax[0],raw_minmax[1],raw_minmax[2],
         width_ticks_last,period_ticks_last,work.last_ipeak,work.last_bus_last,work.last_col_peak};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void nv_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void nv_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E11_NV_STATUS,ctl.peer,++nv_serial);
     const uint32_t words[]={nv.cap,nv.mask,nv.generation,zero_mask,preview_mask,preview_id,
         scale_mask,scaled[0],scaled[1],nv_slot,save_result,pin_bad};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void cal_info_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void cal_info_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E11_CAL_INFO,ctl.peer,nv.generation);
     /* Endpoint summary for diagnostics, not the multipoint gain. */
     E13Fit *b=&nv.fit[0],*c=&nv.fit[1];
@@ -922,7 +922,7 @@ static void cal_info_packet(uint32_t now){
  * of four extra frames can exhaust the existing high-priority queue.
  * Flags: channel bit 1/4, candidate bit 8, mathematically valid bit 16.
  * id is flash generation for stored points, preview token for candidate. */
-static void fit_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void fit_packet(uint32_t now){
     unsigned k=fit_turn&3u,i=k&1u,draft=k>>1;
     uint32_t bit=1u<<(2*i);
     E13Fit *f=draft?&candidate[i]:&nv.fit[i];
@@ -938,7 +938,7 @@ static void fit_packet(uint32_t now){
     if(++fit_chunk*4u>=f->n){fit_chunk=0;++fit_turn;}
     offer(0,SW_CONTROL,p,0,now);
 }
-static void scale_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void scale_packet(uint32_t now){
     uint32_t extrap=0;
     for(unsigned i=0;i<2;++i){
         const E13Fit *f=&nv.fit[i];uint32_t bit=1u<<(2*i);
@@ -950,7 +950,7 @@ static void scale_packet(uint32_t now){
     offer(0,SW_CONTROL,p,0,now);
 }
 
-static void engineering_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void engineering_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E16_MEASURE,ctl.peer,eng_id);
     uint32_t flags=eng.flags, power_valid=energy_window.ready&&energy_window.valid&&
         (nv.mask&1u)&&nv.generation&&shadow.configured_id&&!shadow.pending&&shadow.configured[3]==nv.cap&&!fault;
@@ -961,7 +961,7 @@ static void engineering_packet(uint32_t now){
     for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void e17_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void e17_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E17_MEASURE,ctl.peer,eng_id);
     uint32_t flags=e17_flags, next_mj=0;
     bool ok=!fault&&e17_config&&shadow.configured_id==e17_config&&!shadow.pending&&nv.generation&&
@@ -981,7 +981,7 @@ static void e17_packet(uint32_t now){
     for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void e18_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void e18_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,28u,ctl.peer,eng_id);
     bool ok=!fault&&e17_config&&shadow.configured_id==e17_config&&!shadow.pending&&
         nv.generation&&(nv.mask&7u)==7u&&shadow.configured[3]==nv.cap;
@@ -994,7 +994,7 @@ static void e18_packet(uint32_t now){
     offer(0,SW_CONTROL,p,0,now);
 }
 static Result run_stats;
-static void e17_fault_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void e17_fault_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E17_FAULT,ctl.peer,fault);
     const uint32_t words[]={work.capture_bad,edge_overflow,work.edge_order_bad,
         work.dropped[0],work.dropped[1],work.dropped[2],work.dropped[3],
@@ -1002,7 +1002,7 @@ static void e17_fault_packet(uint32_t now){
     for(unsigned i=0;i<12u;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
-static void metrics_packet(uint32_t now){
+static __attribute__((optimize("Os"))) void metrics_packet(uint32_t now){
     uint8_t p[64];e10_packet(p,E10_METRICS,ctl.peer,++metrics_id);
     const uint32_t words[]={run_stats.status,run_stats.max_block_cycles,run_stats.max_process_cycles,run_stats.max_dma_lag,
         timing.width_bad+timing.period_bad+timing.arr_bad+timing.stage_bad+pin_bad+edge.overrun+edge.scan_count_bad+edge_overflow+work.edge_order_bad,
