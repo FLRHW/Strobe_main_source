@@ -1,3 +1,7 @@
+## E30 collector C3 bench result — 2026-12-28
+
+Owner reports DISARM: VCOL ON unavailable, OFF 15.5 V, MAX COL ON active, pulses stop, DIAG6 LIMIT; deliberate re-enable reproduces behavior. Scope screenshot image(20261228-174541).png shows LAMP_EN ~107 us (100 us/div), turn-off transient clipped. DISARM cutoff and inhibit/rearm behavior PASS for low-voltage setup; Main fault code not explicitly reported in C3. VCOL ON still unavailable on this truncated pulse, remains an observation limitation. Insufficient-window test and fault-code confirmation outstanding. No firmware changes.
+
 ## E30 collector C2 bench result — 2026-12-28
 
 Owner reports LIMIT: VCOL ON alternates unavailable and 1.8 V; OFF 15.5–15.7 V; MAX COL ON active, repeated pulses continue. Scope screenshot image(20261228-174437).png shows LAMP_EN approximately 107 us (100 us/div), consistent with 100 us blanking followed by cutoff. Collector turn-off spike clips at selected 5 V/div, so ADC sampled peak accuracy not established. LIMIT reaction PASS for low-voltage behavior; ON observation recovery partial, not guaranteed for short postblank sample window. No relaxation of validity criteria; investigate if warranted. C3 and insufficient-window test pending.
