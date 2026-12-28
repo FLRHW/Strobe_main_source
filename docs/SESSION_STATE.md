@@ -1,3 +1,7 @@
+## E31 Main target CI PASS — 2026-12-28
+
+Exact source 02556d841980aa7c469da4109e443a81d9917bc3, Actions 52352089803: full native suite and target compile/link passed, zero compiler/linker warnings. FLASH 50196/53248 (3052 free; 2576 B reclaimed versus E30), SRAM 30968/32768 (1800 free), linker static only. O0 project retained; selected foreground packet/command functions Os, existing acquisition/IRQ optimizations unchanged. HMI paired build pending; no hardware release until both checked. Timing margin/protection hardware revalidation required. No changes to validity criteria, persistent layout or feature set.
+
 ## E31 source candidate — 2026-12-28
 
 Owner authorizes E31 after E30 bench tests. HMI 2.1.15 / Main 2.0.11, caps 00FF, matched pair. See [E31_TEST.md](E31_TEST.md). E31 local UI render, worker snapshot, supervisor/startup, Main IRQ/replay and collector regression passed (local ASan replay required detect_leaks=0 because sandbox ptrace; CI sanitizer unchanged). Full native and target build pending exact source CI. C4 screenshot showed full width and fault0/no value; continued pulses not explicitly reported. No HV release. Overnight deferred.
