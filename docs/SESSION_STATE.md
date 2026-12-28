@@ -1,3 +1,7 @@
+## E31 collector D3 — 2026-12-28
+
+Owner reports DISARM: MEAS width unavailable, VCOL ON unavailable, OFF 15.5 V, pulses stop. Functional inhibit observed; actual cutoff width not reported. Source marks width valid in SW_TELEMETRY only if ctl.state==E10_RUNNING and width_ticks_last nonzero, which explains unavailable display after disarm. Ask for scope width if captured; D4 pending. Do not claim D3 timing verified from HMI. No firmware changes.
+
 ## E31 collector D2 — 2026-12-28
 
 Owner reports 107 us MEAS width, VCOL ON unavailable, OFF 15.2–15.5 V, pulses continue; screenshot image(20261228-190139).png confirms approximately 107 us LAMP_EN width. Owner typed D1 again directly after D2 LIMIT instructions, interpreted as D2 subject to correction. D2 cutoff/repetition matches E30; VCOL ON unavailable on truncated pulse and scope transient clipped, accuracy not established. D3/D4 pending.
