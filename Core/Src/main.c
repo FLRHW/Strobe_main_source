@@ -31,7 +31,7 @@ enum {S_PENDING=0,S_RUNNING=1,S_PASS=2,S_PLAN=3,S_INIT=4,S_ADC_OVR=5,
       S_PIN=12,S_RATE=13,S_WORK=14,S_UART=15,S_RX=16,S_CAPTURE=17,S_LINK=18};
 #define WAVE_QCAP 16u
 #define S_TIMEOUT_TICKS (SYNC_CLOCK/5u)
-typedef struct {uint32_t boundary,rising,col;} EdgeEvent;
+typedef struct {uint32_t boundary;uint8_t rising,col;uint16_t trip_raw;} EdgeEvent;
 typedef struct {uint8_t type,kind,n,data[SW_MAX_PAYLOAD];} TxFrame;
 typedef struct {uint32_t head,tail,capacity;TxFrame *q;} TxQueue;
 static WorkStats work;
@@ -97,7 +97,7 @@ static E17Integral iv_pulse;
 static E17History residual;
 static E17Rolling rolling;
 static uint32_t e17_config,e17_accept,e17_peer,e17_flags,e17_iv_mj,e17_pred_mj,e17_previous_mean,e17_previous_n;
-static uint32_t e17_history_epoch;
+static uint32_t e17_history_epoch,e30_iv_bad;
 static void e17_context(uint32_t base){
     uint32_t id=shadow.pending?0:shadow.configured_id,accepted=timing.accepted;
     if(id!=e17_config||accepted!=e17_accept||ctl.peer!=e17_peer){
@@ -131,6 +131,7 @@ static volatile uint32_t outen,finished,high_arr,low_arr,rise_stamp;
 static uint16_t col_upper;
 static bool col_ready;
 static volatile uint32_t col_result,col_gate_cycle,col_gate_open,col_stop;
+static volatile uint16_t col_gate_scan,col_trip_raw;
 static uint32_t col_peak_blanked,col_n_blanked,pulse_col_result;
 static uint16_t col_voltage(const void *ctx,uint32_t raw){return e17_voltage(ctx,raw);}
 static inline void col_gate_off(void){
@@ -171,7 +172,7 @@ void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
         if(n-f>SYNC_RING+1u || (!history_ready&&n<3u)) {++edge.scan_count_bad;return;}
         uint32_t h=edge_head;
         if(h-edge_tail>=E04_EDGE_CAP){++edge_overflow;return;}
-        edge_queue[h&(E04_EDGE_CAP-1u)]=(EdgeEvent){e04_edge_boundary(n,rising),rising,rising?COL_OFF:col_result};
+        edge_queue[h&(E04_EDGE_CAP-1u)]=(EdgeEvent){e04_edge_boundary(n,rising),rising,rising?COL_OFF:col_result,rising?UINT16_MAX:col_trip_raw};
         __DMB();edge_head=h+1u;
         if(h+1u-edge_tail>edge_peak)edge_peak=h+1u-edge_tail;
 
@@ -181,6 +182,7 @@ void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
  * priority, so edge publication has exactly one producer at a time.
  * A normal timer update wins over the blanking compare. */
 static inline void col_begin(void){
+    col_trip_raw=UINT16_MAX;
     if(!limit_store.settings.col_dv)return;
     col_result=COL_NO_WINDOW;
     if(!e29_window(high_arr,limit_store.settings.blank_us))return;
@@ -191,7 +193,7 @@ static inline void col_begin(void){
 }
 static inline void col_complete(void){
     if(!limit_store.settings.col_dv)return;
-    if(col_gate_open){
+    if(col_gate_open&&col_result!=COL_TRIP){
         if(ADC2->ISR&ADC_ISR_AWD1)col_result=COL_TRIP;
         else if((uint32_t)(DWT->CYCCNT-col_gate_cycle)>=600u)col_result=COL_CLEAR;
     }
@@ -205,12 +207,27 @@ void ADC1_2_IRQHandler(void){
     /* Where the fall update has already occurred, let TIM2 record it and
        consume the watchdog flag; do not emit an extra falling edge. */
     if(TIM2->SR&TIM_SR_UIF){ADC2->IER&=~ADC_IER_AWD1IE;return;}
+    /* Snapshot DMA progress before any falling edge. Check a stable
+       counter and only a completed post-gate conversion above threshold. */
+    uint16_t cn=(uint16_t)TIM4->CNT;
+    uint32_t rem=DMA1_Channel2->CNDTR;
+    uint16_t cn2=(uint16_t)TIM4->CNT;
+    bool warn=(limit_store.settings.policy&E30_COL_WARN)!=0;
     uint32_t plo=TIM3->CNT,lo=DWT->CYCCNT;
-    lamp_low();
+    if(!warn)lamp_low();
     uint32_t hi=DWT->CYCCNT,phi=TIM3->CNT;
     uint16_t count=(uint16_t)TIM4->CNT;
     uint32_t check=TIM3->CNT;
-    outen=0;col_result=COL_TRIP;col_gate_off();
+    col_result=COL_TRIP;
+    if(cn==cn2){
+        uint32_t lag=sync_dma_lag(cn,rem);
+        if(e30_trip_sample(col_gate_scan,cn,lag)){
+            uint16_t v=dma[3u*((cn-lag-1u)&(SYNC_RING-1u))+2u];
+            if(v>col_upper)col_trip_raw=v;
+        }
+    }
+    if(warn){ADC2->IER&=~ADC_IER_AWD1IE;ADC2->ISR=ADC_ISR_AWD1;return;}
+    outen=0;col_gate_off();
     if(limit_store.settings.policy&4u)col_stop_now();
     else if(stop_requested){TIM2->CR1=0;finished=1;}
     else{
@@ -232,7 +249,7 @@ void sync_tim2_irq(void)
     if(!(TIM2->SR&TIM_SR_UIF)){
         if((TIM2->SR&TIM_SR_CC1IF)&&(TIM2->DIER&TIM_DIER_CC1IE)){
             TIM2->DIER&=~TIM_DIER_CC1IE;TIM2->SR=~TIM_SR_CC1IF;
-            if(outen){col_gate_cycle=DWT->CYCCNT;ADC2->ISR=ADC_ISR_AWD1;col_gate_open=1;ADC2->IER|=ADC_IER_AWD1IE;}
+            if(outen){col_gate_cycle=DWT->CYCCNT;col_gate_scan=(uint16_t)TIM4->CNT;ADC2->ISR=ADC_ISR_AWD1;col_gate_open=1;ADC2->IER|=ADC_IER_AWD1IE;}
         }
         return;
     }
@@ -490,7 +507,7 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
         (uint16_t)pulse.ipeak,(uint16_t)pulse.col_peak,n,cap_ok);
     eng_id=work.pulses_measured;
     e17_flags=(n<25u?E17_SHORT:0u)|(iv_scale.nominal?E17_NOMINAL:0u)|(iv_pulse.neg?E17_NEG:0u);
-    e17_iv_mj=e17_pred_mj=0;
+    e17_iv_mj=e17_pred_mj=0;e30_iv_bad=iv_pulse.bad;
     e17_previous_n=residual.n;e17_previous_mean=e17_mean(&residual);
     if(n==iv_pulse.n&&e17_pulse_epoch==e17_history_epoch&&e17_integral_mj(&iv_pulse,&e17_iv_mj))e17_flags|=E17_IV;
     if((eng.flags&(E16_PRE|E16_PRE_EST|E16_CAP))==(E16_PRE|E16_CAP)&&
@@ -507,13 +524,21 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     }
     /* Displayed maximum after blanking and acquisition guard. The actual
      * fast cutoff uses ADC2 watchdog, not this delayed block calculation.
-     * Off sample remains falling boundary +3, like BUS POST. */
+     * Off is sampled maximum over the next 100 us; BUS POST unchanged. */
     e18_col_flags=e18_col_on=e18_col_off=0;
-    if(n&&(nv.mask&4u)){
+    if(nv.mask&4u){
         uint16_t on=(limit_store.settings.blank_us||limit_store.settings.col_dv)?
             (col_n_blanked?e17_voltage(&iv_scale.voltage[1],col_peak_blanked):E17_INVALID):
-            e17_voltage(&iv_scale.voltage[1],pulse.col_peak);
-        uint16_t off=e17_voltage(&iv_scale.voltage[1],mirror[(boundary+3u)&(SYNC_MIRROR-1u)][2]);
+            (n?e17_voltage(&iv_scale.voltage[1],pulse.col_peak):E17_INVALID);
+        uint32_t start=boundary+2u,n_off=E30_OFF_SCANS;
+        if(edge_head-edge_tail>1u){
+            EdgeEvent next=edge_queue[(edge_tail+1u)&(E04_EDGE_CAP-1u)];
+            /* Rising boundary +1 guard: last wholly off scan < boundary-2. */
+            if(next.rising&&e10_before(next.boundary-2u,start+n_off))
+                n_off=e10_after(next.boundary-2u,start)?next.boundary-2u-start:0u;
+        }
+        uint16_t off=e17_voltage(&iv_scale.voltage[1],e30_off_peak((const uint16_t (*)[3])mirror,SYNC_MIRROR-1u,start,n_off));
+        if(n_off!=E30_OFF_SCANS)off=E17_INVALID;
         if(on!=E17_INVALID&&pulse_col_result!=COL_NO_WINDOW&&pulse_col_result!=COL_INVALID){e18_col_flags|=2u;e18_col_on=on;}
         if(off!=E17_INVALID){e18_col_flags|=4u;e18_col_off=off;}
     }
@@ -606,6 +631,10 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
                 if(!pulse_active)++work.edge_order_bad;
                 else{
                     pulse_col_result=e.col;
+                    if(e.trip_raw!=UINT16_MAX){
+                        if(e.trip_raw>col_peak_blanked)col_peak_blanked=e.trip_raw;
+                        ++col_n_blanked;
+                    }
                     e29_observation(&limits,limit_store.settings,e.col);
                     pulse_finish(e.boundary);
                 }
@@ -960,7 +989,7 @@ static void e18_packet(uint32_t now){
     uint32_t flags=(power?1u:0u)|(!fault&&eng_id?e18_col_flags:0u);
     const uint32_t words[]={flags,power?e18_lamp_power(&rolling):0u,
         flags&2u?e18_col_on:0u,flags&4u?e18_col_off:0u,
-        rolling.end,rolling.duration,rolling.n,rolling.lamp_bad,nv.generation,0,0,0};
+        rolling.end,rolling.duration,rolling.n,rolling.lamp_bad,nv.generation,eng.raw_pre,eng.raw_post,e30_iv_bad};
     for(unsigned i=0;i<12;++i)sw_put32(p+16+4*i,words[i]);
     offer(0,SW_CONTROL,p,0,now);
 }
@@ -1087,7 +1116,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     ACQ_YIELD(16u);
     if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_limits,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E25_STATUS,ctl.peer,limit_store.next);
-        const uint32_t words[]={limit_store.settings.energy_mj,limit_store.settings.power_dw,limit_store.settings.policy|(limit_store.settings.col_dv<<3),
+        const uint32_t words[]={limit_store.settings.energy_mj,limit_store.settings.power_dw,e30_col_pack(limit_store.settings),
             (limit_store.valid?E25_SAVE:0u)|(!e26_available()?E25_FULL:0u)|(limit_store.settings.blank_us<<2),
             limits.limit.active,limits.limit.latched,limits.limit.unknown,
             limits.invalid_active,limits.invalid_latched,e25_trip(&limits,limit_store.settings),pulse_queue_peak,control_deferred};

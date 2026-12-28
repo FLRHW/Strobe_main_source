@@ -9,7 +9,7 @@ int main(void){
     assert(!e25_settings_valid((E25Settings){9999100,0,0,0,0}));
     assert(!e25_settings_valid((E25Settings){123,0,0,0,0}));
     assert(!e25_settings_valid((E25Settings){100,100000,0,0,0}));
-    assert(!e25_settings_valid((E25Settings){100,0,8,0,0}));
+    assert(!e25_settings_valid((E25Settings){100,0,16,0,0}));
     assert(e25_can_arm(x,true,true)&&!e25_can_arm(x,false,true)&&!e25_can_arm(x,true,false));
     e25_epoch(&r,x);
     e25_prediction(&r,x,missing);assert(!e25_trip(&r,x));

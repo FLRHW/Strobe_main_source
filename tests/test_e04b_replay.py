@@ -24,7 +24,7 @@ harness = r'''
 static E10Control ctl={.peer=1};
 
 #define __DMB() ((void)0)
-typedef struct {uint32_t boundary,rising,col;} EdgeEvent;
+typedef struct {uint32_t boundary;uint8_t rising,col;uint16_t trip_raw;} EdgeEvent;
 static EdgeEvent edge_queue[E04_EDGE_CAP];
 static uint32_t edge_head,edge_tail, pulse_active,next_wave,wave_step;
 static uint16_t mirror[SYNC_MIRROR][3];
@@ -84,7 +84,7 @@ static void reference(uint32_t base){
                 iv_pulse=(E17Integral){0};e17_pulse_epoch=e17_history_epoch;
                 pulse=(E04Pulse){.bus_min=4095u};pulse_active=1;col_peak_blanked=col_n_blanked=0;
             }else{
-                if(!pulse_active)++work.edge_order_bad;else {pulse_col_result=e.col;e29_observation(&limits,limit_store.settings,e.col);pulse_finish(e.boundary);}
+                if(!pulse_active)++work.edge_order_bad;else {pulse_col_result=e.col;if(e.trip_raw!=UINT16_MAX){if(e.trip_raw>col_peak_blanked)col_peak_blanked=e.trip_raw;++col_n_blanked;}e29_observation(&limits,limit_store.settings,e.col);pulse_finish(e.boundary);}
                 pulse_active=0;
             }
             ++edge_tail;
@@ -119,7 +119,7 @@ static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
     static const uint32_t boundaries[]={3,5,25,27,256,512,515,1024,1025,1536,1600,1602,1700,3000};
     edge_head=edge_tail=UINT32_MAX-7u;
     for(unsigned i=0;i<sizeof boundaries/sizeof boundaries[0];++i){
-        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u,COL_OFF};
+        edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u,COL_OFF,(i&1u)&&i%3==0?3000u:UINT16_MAX};
         ++edge_head;
     }
     pulse_active=logn=col_peak_blanked=col_n_blanked=pulse_col_result=0;next_wave=origin;wave_step=step;
@@ -143,7 +143,7 @@ int main(void){
     assert(e13_add(&c.fit[1],0,0)&&e13_add(&c.fit[1],3900000,800000));
     e17_prepare(&iv_scale,&c);
     const uint32_t steps[]={0,25,50,1000,7};
-    const uint32_t blanks[]={0,1,20,999999};
+    const uint32_t blanks[]={0,1,20,200};
     for(unsigned b=0;b<4;++b){limit_store.settings.blank_us=blanks[b];
     for(unsigned wrap=0;wrap<2;++wrap){
     uint32_t origin=wrap?UINT32_MAX-2047u:0u;

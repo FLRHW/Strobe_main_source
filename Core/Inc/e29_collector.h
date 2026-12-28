@@ -24,14 +24,14 @@ static inline uint32_t e29_gate_tick(uint32_t blank_us){
     return ((blank_us+2u)*75u+1u)/2u;
 }
 static inline bool e29_window(uint32_t high_arr,uint32_t blank_us){
-    return blank_us<=999999u&&high_arr>=e29_gate_tick(blank_us)+150u;
+    return blank_us<=E30_BLANK_MAX_US&&high_arr>=e29_gate_tick(blank_us)+150u;
 }
 /* Conservative upper raw threshold, valid only on a monotonic calibrated
  * mapping covering the requested limit. ADC saturation is above threshold. */
 typedef uint16_t (*E29Voltage)(const void *,uint32_t);
 static inline bool e29_raw_upper(const void *ctx,E29Voltage convert,uint32_t hi,
                                  uint32_t dv,uint16_t *upper){
-    if(!dv||dv>10000u||!hi||hi>4094u)return false;
+    if(!dv||dv>E30_COL_MAX_DV||!hi||hi>4094u)return false;
     uint16_t previous=convert(ctx,0);
     if(previous==65535u||previous>dv)return false;
     uint32_t first=0;
@@ -51,4 +51,15 @@ static inline bool e29_raw_upper(const void *ctx,E29Voltage convert,uint32_t hi,
 /* Early WARN fall preserves original rising-to-rising period. A pending
  * update wins over rewriting ARR, so no already-expired interval is lost. */
 static inline uint32_t e29_warn_arr(uint32_t high,uint32_t low){return high+low+1u;}
+/* Last completed scan at a stable pre-fall trigger count. Never read DR.
+ * Gate count denotes first scan that can start after gate opens. */
+static inline bool e30_trip_sample(uint16_t gate,uint16_t count,uint32_t lag){
+    return lag<=1u&&(uint16_t)(count-gate)>lag&&(uint16_t)(count-gate)<32768u;
+}
+#define E30_OFF_SCANS 50u
+static inline uint16_t e30_off_peak(const uint16_t (*rows)[3],uint32_t mask,uint32_t start,uint32_t n){
+    uint16_t peak=0;
+    for(uint32_t k=0;k<n;++k){uint16_t v=rows[(start+k)&mask][2];if(v>peak)peak=v;}
+    return peak;
+}
 #endif

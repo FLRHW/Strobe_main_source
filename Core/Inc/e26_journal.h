@@ -21,7 +21,7 @@ static inline bool e26_encode(E26Record *r,const E26Snapshot *x){
     if(!e13_encode(&cal,&c))return false;
     r->w[0]=E26_MAGIC;r->w[1]=x->seq;
     memcpy(r->w+2,cal.word,sizeof cal);
-    r->w[34]=x->limits.energy_mj;r->w[35]=x->limits.power_dw;r->w[36]=x->limits.policy|(x->limits.col_dv<<3);
+    r->w[34]=x->limits.energy_mj;r->w[35]=x->limits.power_dw;r->w[36]=e30_col_pack(x->limits);
     r->w[37]=(x->valid?1u:0u)|(x->config.generation?2u:0u)|(x->limits.blank_us<<2);
     r->w[38]=e11_crc(r->w,38);r->w[39]=E26_COMMIT;return true;
 }
@@ -29,7 +29,12 @@ static inline bool e26_decode(const E26Record *r,E26Snapshot *x){
     if(r->w[0]!=E26_MAGIC||!r->w[1]||r->w[39]!=E26_COMMIT||
        r->w[38]!=e11_crc(r->w,38))return false;
     E13Record cal;memcpy(cal.word,r->w+2,sizeof cal);
-    E26Snapshot t={.seq=r->w[1],.limits={r->w[34],r->w[35],r->w[36]&7u,r->w[36]>>3,r->w[37]>>2},.valid=(r->w[37]&1u)!=0};
+    E26Snapshot t={.seq=r->w[1],.limits=e30_col_unpack(r->w[34],r->w[35],r->w[36],r->w[37]>>2),.valid=(r->w[37]&1u)!=0};
+    /* Decode old E29 snapshots without falling back to stale calibration.
+     * A formerly legal oversized setting requires explicit user save. */
+    if(t.limits.col_dv>10000u||t.limits.blank_us>999999u)return false;
+    if(t.limits.col_dv>E30_COL_MAX_DV){t.limits.col_dv=E30_COL_MAX_DV;t.valid=false;}
+    if(t.limits.blank_us>E30_BLANK_MAX_US){t.limits.blank_us=E30_BLANK_MAX_US;t.valid=false;}
     if(!e13_decode(&cal,&t.config)||!e25_settings_valid(t.limits))return false;
     if(!(r->w[37]&2u)){if(t.config.generation!=1u||t.config.mask)return false;t.config.generation=0;}
     *x=t;return true;
