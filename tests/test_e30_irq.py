@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
 src=(root/"Core/Src/main.c").read_text()
-body=src[src.index("static inline void col_complete(void)"):src.index("/* Preserve E10 validated")]
+body=src[src.index("static inline void col_begin(void)"):src.index("/* Preserve E10 validated")]
 harness=r'''
 #include <assert.h>
 #include <stdint.h>
@@ -14,9 +14,11 @@ harness=r'''
 #define ADC_ISR_AWD1 1u
 #define ADC_IER_AWD1IE 1u
 #define TIM_SR_UIF 1u
+#define TIM_SR_CC1IF 2u
+#define TIM_DIER_CC1IE 2u
 #define LAMP_EN_Pin 1u
 static struct {uint32_t ISR,IER;} adc;
-static struct {uint32_t SR,ARR,CR1,CNT;} tim2,tim3,tim4;
+static struct {uint32_t SR,ARR,CR1,CNT,CCR1,DIER;} tim2,tim3,tim4;
 static struct {uint32_t CNDTR;} dma2;
 static struct {uint32_t CYCCNT;} dwt;
 static struct {uint32_t IDR;} gpio;
@@ -49,6 +51,18 @@ static void setup(uint32_t policy){
     col_upper=10;col_trip_raw=UINT16_MAX;dma[302]=12;
 }
 int main(void){
+    setup(4);col_gate_open=adc.ISR=0;tim2.CNT=0;tim2.DIER=0;
+    high_arr=e29_gate_tick(100)+200;col_begin();
+    assert(col_result==COL_INVALID&&tim2.CCR1==e29_gate_tick(100)&&(tim2.DIER&TIM_DIER_CC1IE));
+    setup(4);col_gate_open=adc.ISR=0;tim2.CNT=51;tim2.DIER=0;
+    high_arr=e29_gate_tick(100)+200;col_begin();
+    assert(col_result==COL_INVALID&&!tim2.DIER);col_complete();assert(stop_calls==1);
+    setup(4);col_gate_open=adc.ISR=0;tim2.CNT=0;tim2.DIER=0;
+    high_arr=e29_gate_tick(100)+149;col_begin();
+    assert(col_result==COL_NO_WINDOW&&!tim2.DIER);col_complete();assert(!stop_calls);
+    setup(E30_COL_WARN);col_gate_open=adc.ISR=0;tim2.CNT=51;tim2.DIER=0;
+    high_arr=e29_gate_tick(100)+200;col_begin();col_complete();
+    assert(col_result==COL_INVALID&&!stop_calls);
     setup(E30_COL_WARN);ADC1_2_IRQHandler();
     assert(col_result==COL_TRIP&&col_trip_raw==12&&outen&&gpio.IDR&&tim2.ARR==high_arr&&!falls&&!stop_calls);
     assert(!adc.IER&&col_gate_open);

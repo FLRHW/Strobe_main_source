@@ -13,7 +13,7 @@ enum {E17_IV=1,E17_PRED=2,E17_SHORT=4,E17_NEG=8,E17_POWER=16,
       E17_READY=32,E17_NOMINAL=64,E17_NEXT=128};
 typedef struct {uint32_t lo,hi,base,slope;} E17Segment;
 typedef struct {E17Segment s[11];uint8_t bin[256];uint16_t lut[1025],knot[11][4];uint32_t knot_n,n,hi;} E17Scale;
-typedef struct {E17Scale voltage[2];uint32_t i_start,i_base,i_slope,valid,nominal;} E17Scales;
+typedef struct {E17Scale voltage[2];uint32_t i_start,i_base,i_slope,valid,nominal,current_valid;} E17Scales;
 static inline void e17_prepare_segments(E17Scale *s,const E13Fit *f){
     *s=(E17Scale){0};
     if(f->n<2||!f->gain)return;
@@ -76,35 +76,53 @@ static inline uint16_t e17_voltage(const E17Scale *s,uint32_t raw){
 }
 static inline void e17_prepare(E17Scales *s,const E13Config *c){
     *s=(E17Scales){0};s->nominal=c->iref==0;
-    if((c->mask&7u)!=7u)return;
-    e17_prepare_voltage(&s->voltage[0],&c->fit[0]);
-    e17_prepare_voltage(&s->voltage[1],&c->fit[1]);
-    if(!s->voltage[0].n||!s->voltage[1].n)return;
+    if(c->mask&1u)e17_prepare_voltage(&s->voltage[0],&c->fit[0]);
+    if(c->mask&4u)e17_prepare_voltage(&s->voltage[1],&c->fit[1]);
+    if(!(c->mask&2u))return;
     s->i_start=c->izero/1000u+1u;
     uint64_t den=c->iref?(uint64_t)(c->ihigh-c->izero)*100u:273u*100u;
     uint64_t num=(uint64_t)(c->iref?c->iref:44u)*E17_ONE;
     s->i_base=(uint32_t)((num*(s->i_start*1000u-c->izero)+den/2u)/den);
-    s->i_slope=(uint32_t)((num*1000u+den/2u)/den);s->valid=1;
+    s->i_slope=(uint32_t)((num*1000u+den/2u)/den);s->current_valid=1;s->valid=s->voltage[0].n&&s->voltage[1].n;
 }
 static inline uint16_t e17_current(const E17Scales *s,uint32_t raw){
     if(raw>=4095u)return E17_INVALID;
     if(raw<s->i_start)return 0;
     return (uint16_t)((s->i_base+(raw-s->i_start)*s->i_slope+E17_ONE/2u)>>E17_Q);
 }
-typedef struct {int64_t sum;uint32_t n,bad,neg;} E17Integral;
-static inline void e17_integrate(E17Integral *a,const E17Scales *s,uint16_t (*v)[3],uint32_t n){
-    if(!s->valid){a->bad+=n;return;}
+typedef struct {int64_t sum;uint32_t n,bad,neg;uint16_t vce_peak;bool vce_seen,vce_bad;} E17Integral;
+/* Display-only estimate: nominal parallel 10 mOhm emitter shunt.
+ * Input units dV/dA, hence emitter dV = current dA / 100.
+ * Never use this estimator for the ADC watchdog or lamp-energy integral.
+ * Paired scan samples, not separately maximised channels. */
+static inline uint16_t e33_vce(uint16_t col,uint16_t cur){
+    uint32_t emitter=(cur+50u)/100u;
+    return col>emitter?(uint16_t)(col-emitter):0u;
+}
+static inline void e33_integrate(E17Integral *a,const E17Scales *s,uint16_t (*v)[3],uint32_t n,uint32_t skip){
+    if(!s->current_valid||!s->voltage[1].n){a->bad+=n;return;}
     int64_t sum=a->sum;uint32_t bad=a->bad,neg=a->neg;
+    uint16_t peak=a->vce_peak;bool seen=a->vce_seen,invalid=a->vce_bad;
     for(uint32_t k=0;k<n;++k){
-        uint16_t bus=e17_voltage(&s->voltage[0],v[k][0]);
         uint16_t col=e17_voltage(&s->voltage[1],v[k][2]);
         uint16_t cur=e17_current(s,v[k][1]);
-        if(bus==E17_INVALID||col==E17_INVALID||cur==E17_INVALID){++bad;continue;}
+        bool pair=col!=E17_INVALID&&cur!=E17_INVALID;
+        if(k>=skip){
+            if(pair){uint16_t ce=e33_vce(col,cur);if(ce>peak)peak=ce;seen=true;}
+            else invalid=true;
+        }
+        if(!s->valid){++bad;continue;}
+        uint16_t bus=e17_voltage(&s->voltage[0],v[k][0]);
+        if(bus==E17_INVALID||!pair){++bad;continue;}
         int32_t p=((int32_t)bus-col)*(int32_t)cur;
         if(p<0)++neg;
         sum+=p;
     }
-    a->sum=sum;a->bad=bad;a->neg=neg;a->n+=n;
+    a->sum=sum;a->bad=bad;a->neg=neg;if(s->valid)a->n+=n;
+    a->vce_peak=peak;a->vce_seen=seen;a->vce_bad=invalid;
+}
+static inline void e17_integrate(E17Integral *a,const E17Scales *s,uint16_t (*v)[3],uint32_t n){
+    e33_integrate(a,s,v,n,n);
 }
 static inline bool e17_integral_mj(const E17Integral *a,uint32_t *mj){
     *mj=0;if(!a->n||a->bad||a->sum<0)return false;
@@ -123,6 +141,14 @@ static inline bool e17_predict(const E17History *h,uint32_t cap,uint32_t bus,uin
 }
 /* Frequency is centihertz. 1 s or two nominal periods, whichever longer.
  * Actual edge timestamps populate a trailing scan-domain window. */
+enum {E33_NEXT_OK,E33_NEXT_CONTEXT,E33_NEXT_BUSY,E33_NEXT_NO_HISTORY,E33_NEXT_BUS,E33_NEXT_RESIDUAL};
+static inline uint32_t e33_next_reason(bool context,bool idle,bool history,bool have_residual,bool bus_valid,bool predicted){
+    if(!context)return E33_NEXT_CONTEXT;
+    if(!idle||!history)return E33_NEXT_BUSY;
+    if(!have_residual)return E33_NEXT_NO_HISTORY;
+    if(!bus_valid)return E33_NEXT_BUS;
+    return predicted?E33_NEXT_OK:E33_NEXT_RESIDUAL;
+}
 static inline uint32_t e17_window(uint32_t chz){
     if(chz<5u||chz>29999u)return 0;
     return chz>=200u?500000u:(100000000u+chz-1u)/chz;

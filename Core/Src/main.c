@@ -186,9 +186,9 @@ static inline void col_begin(void){
     if(!limit_store.settings.col_dv)return;
     col_result=COL_NO_WINDOW;
     if(!e29_window(high_arr,limit_store.settings.blank_us))return;
+    col_result=COL_INVALID; /* feasible but missed runtime gate is NOT a configured bypass */
     uint32_t tick=TIM2->CNT+e29_gate_tick(limit_store.settings.blank_us);
     if(tick>=high_arr-150u)return;
-    col_result=COL_INVALID;
     TIM2->CCR1=tick;TIM2->SR=~TIM_SR_CC1IF;TIM2->DIER|=TIM_DIER_CC1IE;
 }
 static inline void col_complete(void){
@@ -541,6 +541,12 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
         if(n_off!=E30_OFF_SCANS)off=E17_INVALID;
         if(on!=E17_INVALID&&pulse_col_result!=COL_NO_WINDOW&&pulse_col_result!=COL_INVALID){e18_col_flags|=2u;e18_col_on=on;}
         if(off!=E17_INVALID){e18_col_flags|=4u;e18_col_off=off;}
+        /* E33 op28 flags bit 3 + upper half contain paired VCE estimate;
+         * existing raw collector ON/OFF words retain their meanings.
+         * A truncated watchdog trip may lack the exact paired trip scan. */
+        if(iv_pulse.vce_seen&&!iv_pulse.vce_bad&&pulse_col_result!=COL_NO_WINDOW&&pulse_col_result!=COL_INVALID&&
+           (pulse_col_result!=COL_TRIP||(limit_store.settings.policy&E30_COL_WARN)))
+            e18_col_flags|=8u|((uint32_t)iv_pulse.vce_peak<<16);
     }
     e16_add_pulse(&energy_window,boundary,&eng);
     if(!work.pulse_stream)return;
@@ -643,17 +649,19 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
             ++edge_tail;
         }
         if(pulse_active){
+            uint32_t vce_skip=0;
             if(limit_store.settings.blank_us||limit_store.settings.col_dv){
                 uint32_t skip=(limit_store.settings.blank_us+1u)/2u+2u;
                 uint32_t start=i;
                 if(i-pulse_first_scan<skip){uint32_t d=skip-(i-pulse_first_scan);start+=d<stop-i?d:stop-i;}
+                vce_skip=start-i;
                 for(uint32_t k=start;k!=stop;++k){
                     uint32_t raw=mirror[k&(SYNC_MIRROR-1u)][2];
                     if(raw>col_peak_blanked)col_peak_blanked=raw;
                     ++col_n_blanked;
                 }
             }
-            e17_integrate(&iv_pulse,&iv_scale,&mirror[i&(SYNC_MIRROR-1u)],stop-i);
+            e33_integrate(&iv_pulse,&iv_scale,&mirror[i&(SYNC_MIRROR-1u)],stop-i,vce_skip);
             e04_accum_span(&pulse,&mirror[i&(SYNC_MIRROR-1u)],stop-i,
                            &work.sum_current,&work.sum_raw_product);
         }
@@ -791,7 +799,7 @@ static __attribute__((optimize("Os"))) void control_receive(const SWFrame *f){
     }
     if(!e10_after(id,ctl.last_cmd))return;
     uint32_t status=E10_DENIED;
-    bool ready=(!limit_store.settings.col_dv||col_ready)&&history_ready&&raw_valid&&!cal_wait&&e25_can_arm(limit_store.settings,limit_store.valid,iv_scale.valid)&&(limit_owner||!e25_enabled(limit_store.settings))&&shadow.configured[3]==nv.cap&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending);
+    bool ready=(!limit_store.settings.col_dv||(col_ready&&iv_scale.valid))&&history_ready&&raw_valid&&!cal_wait&&e25_can_arm(limit_store.settings,limit_store.valid,iv_scale.valid)&&(limit_owner||!e25_enabled(limit_store.settings))&&shadow.configured[3]==nv.cap&&e10_arm_allowed(&ctl,peer,id,arg,shadow.configured_id,shadow.pending);
     if(op==E15_ARM_PREP){
         if(e05_zero(p+20,44)&&e15_prepare(&arm,peer,arg,id,last_ms,ready))status=E10_OK;
         else e15_revoke(&arm);
@@ -969,12 +977,15 @@ static __attribute__((optimize("Os"))) void e17_packet(uint32_t now){
     if(rolling.ready)flags|=E17_READY;
     bool power=ok&&rolling.ready&&!rolling.bad&&!rolling.overflow;
     if(power)flags|=E17_POWER;
-    if(ok&&!outen&&!pulse_active&&edge_tail==edge_head&&history_ready){
+    bool idle=!outen&&!pulse_active&&edge_tail==edge_head, bus_valid=false, predicted=false;
+    if(ok&&idle&&history_ready&&residual.n){
         uint32_t raw=mirror[(frontier-1u)&(SYNC_MIRROR-1u)][0],mv;
-        if(raw*1000u<=nv.fit[0].p[nv.fit[0].n-1u].raw&&e13_scale(&nv.fit[0],raw*1000u,&mv)&&
-           e17_predict(&residual,nv.cap,(mv+50u)/100u,&next_mj))flags|=E17_NEXT;
+        bus_valid=raw*1000u<=nv.fit[0].p[nv.fit[0].n-1u].raw&&e13_scale(&nv.fit[0],raw*1000u,&mv);
+        if(bus_valid)predicted=e17_predict(&residual,nv.cap,(mv+50u)/100u,&next_mj);
+        if(predicted)flags|=E17_NEXT;
     }
     if(fault)flags=0;
+    flags|=e33_next_reason(ok,idle,history_ready,residual.n!=0,bus_valid,predicted)<<8;
     const uint32_t words[]={nv.generation,flags,flags&E17_IV?e17_iv_mj:0,flags&E17_PRED?e17_pred_mj:0,
         e17_previous_mean,e17_previous_n,rolling.end,rolling.duration,rolling.n,rolling.bad,
         flags&E17_POWER?e17_power(&rolling):0,flags&E17_NEXT?next_mj:0};

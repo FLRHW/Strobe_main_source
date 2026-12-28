@@ -96,6 +96,14 @@ static void reference(uint32_t base){
                 if(vc>col_peak_blanked)col_peak_blanked=vc;
                 ++col_n_blanked;
             }
+            if(!(limit_store.settings.blank_us||limit_store.settings.col_dv)||i-pulse_first_scan>=(limit_store.settings.blank_us+1u)/2u+2u){
+                if(vc>iv_scale.voltage[1].hi||ic>=4095u)iv_pulse.vce_bad=true;
+                else{
+                    int32_t ce=(int32_t)e17_voltage(&iv_scale.voltage[1],vc)-(int32_t)((e17_current(&iv_scale,ic)+50u)/100u);
+                    if(ce>iv_pulse.vce_peak)iv_pulse.vce_peak=(uint16_t)ce;
+                    iv_pulse.vce_seen=true;
+                }
+            }
             ++iv_pulse.n;
             if(vb>iv_scale.voltage[0].hi||vc>iv_scale.voltage[1].hi||ic>=4095u)++iv_pulse.bad;
             else{
@@ -161,6 +169,7 @@ int main(void){
                 assert(a->p.n==b->p.n&&a->p.ipeak==b->p.ipeak&&a->p.bus_first==b->p.bus_first);
                 assert(a->p.bus_last==b->p.bus_last&&a->p.bus_min==b->p.bus_min&&a->p.col_peak==b->p.col_peak);
                 assert(a->iv.sum==b->iv.sum&&a->iv.n==b->iv.n&&a->iv.bad==b->iv.bad&&a->iv.neg==b->iv.neg);
+                assert(a->iv.vce_peak==b->iv.vce_peak&&a->iv.vce_seen==b->iv.vce_seen&&a->iv.vce_bad==b->iv.vce_bad);
                 assert(a->col_peak==b->col_peak&&a->col_n==b->col_n&&a->col_result==b->col_result);
                 assert(a->current==b->current&&a->product==b->product&&a->first_scan==b->first_scan&&a->pre==b->pre&&a->post==b->post);
             }
