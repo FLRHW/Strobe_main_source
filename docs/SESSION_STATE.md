@@ -1,3 +1,7 @@
+## E31 D3 scope confirmation — 2026-12-28
+
+Owner supplied D3 screenshot image(20261228-190348).png: LAMP_EN approximately 107 us at 100 us/div. Consistent with E30 and D2. D3 cutoff timing and inhibit functional PASS in low-voltage setup; VCOL OFF spike clipped, true peak accuracy not established. D4 pending.
+
 ## E31 collector D3 — 2026-12-28
 
 Owner reports DISARM: MEAS width unavailable, VCOL ON unavailable, OFF 15.5 V, pulses stop. Functional inhibit observed; actual cutoff width not reported. Source marks width valid in SW_TELEMETRY only if ctl.state==E10_RUNNING and width_ticks_last nonzero, which explains unavailable display after disarm. Ask for scope width if captured; D4 pending. Do not claim D3 timing verified from HMI. No firmware changes.
