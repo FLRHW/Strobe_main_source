@@ -1,3 +1,7 @@
+## E31 D4 and low-voltage regression summary — 2026-12-28
+
+Owner reports 101 us MEAS width, VCOL ON unavailable, OFF 15.5–16 V, pulses continue; screenshot image(20261228-190450).png shows full ~100 us LAMP_EN width at 100 us/div. Interpreted as D4 (100 us width/200 us blank/DISARM) as requested; screenshot caption typed D3 but message says D4. D4 full-pulse/repetition and unavailable measurement criteria PASS; NO VALUE status and fault0 not separately reported for D4 (E30 C4 did report both). D1 WARN 1.001 ms continuing, ON 1.8–2 V/OFF 2.5–2.8 V; D2 LIMIT 107 us continuing, ON unavailable/OFF 15.2–15.5 V (owner typed D1 after D2 instructions); D3 DISARM ~107 us scope, stops, ON unavailable/OFF 15.5 V, displayed width unavailable because Main only publishes width validity while running. All E31 planned low-voltage reaction/timing behavior tests complete; no measurable regression after Main optimization. Collector true peak accuracy still not validated. E32 backlog SET subpage retention and quantization-aware measurement investigation; proposed retaining last completed width after disarm awaiting owner agreement; no firmware changes until explicit approval. Overnight and HV validation remain deferred.
+
 ## E31 D3 scope confirmation — 2026-12-28
 
 Owner supplied D3 screenshot image(20261228-190348).png: LAMP_EN approximately 107 us at 100 us/div. Consistent with E30 and D2. D3 cutoff timing and inhibit functional PASS in low-voltage setup; VCOL OFF spike clipped, true peak accuracy not established. D4 pending.
