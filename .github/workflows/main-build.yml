@@ -96,6 +96,10 @@ jobs:
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e27_flash.c -o "$RUNNER_TEMP/test-e27"
           "$RUNNER_TEMP/test-e27"
+      - name: E28 journal_dump regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/e28_journal_dump.c -o "$RUNNER_TEMP/test-e28"
+          "$RUNNER_TEMP/test-e28" --self-test
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
