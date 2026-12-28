@@ -105,6 +105,10 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e29_collector.c -o "$RUNNER_TEMP/test-e29"
           "$RUNNER_TEMP/test-e29"
           python3 tests/test_e30_irq.py
+      - name: E32 quantisation and retained timing regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e32_measure.c -o "$RUNNER_TEMP/test-e32"
+          "$RUNNER_TEMP/test-e32"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

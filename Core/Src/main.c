@@ -471,7 +471,7 @@ static inline void limit_power(void){
     if(!x.power_dw||!limits.new_pulse||!rolling.ready)return;
     bool ok=e17_config&&e17_config==shadow.configured_id&&!shadow.pending&&
         nv.generation&&shadow.configured[3]==nv.cap;
-    bool cap_ok=ok&&(nv.mask&1u)&&!rolling.bad&&!rolling.overflow;
+    bool cap_ok=ok&&(nv.mask&1u)&&e32_power_protection_valid(&rolling);
     bool lamp_ok=ok&&iv_scale.valid&&!rolling.lamp_bad&&!rolling.overflow;
     e25_power(&limits,x,true,(E23Value){cap_ok?e17_power(&rolling):0,cap_ok},
                               (E23Value){lamp_ok?e18_lamp_power(&rolling):0,lamp_ok});
@@ -512,13 +512,13 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     if(n==iv_pulse.n&&e17_pulse_epoch==e17_history_epoch&&e17_integral_mj(&iv_pulse,&e17_iv_mj))e17_flags|=E17_IV;
     if((eng.flags&(E16_PRE|E16_PRE_EST|E16_CAP))==(E16_PRE|E16_CAP)&&
        e17_pulse_epoch==e17_history_epoch&&e17_predict(&residual,nv.cap,eng.pre_dv,&e17_pred_mj))e17_flags|=E17_PRED;
-    if((eng.flags&E16_ENERGY)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
+    if(e32_energy_protection_valid(&eng)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
     else residual=(E17History){0};
     e17_push(&rolling,boundary,&eng,(e17_flags&E17_IV)!=0,e17_iv_mj);
     if(limit_store.settings.energy_mj||limit_store.settings.power_dw){
         bool same=cap_ok&&e17_pulse_epoch==e17_history_epoch;
         e25_pulse(&limits,limit_store.settings,
-            (E23Value){eng.energy_mj,same&&(eng.flags&E16_ENERGY)!=0},
+            (E23Value){eng.energy_mj,same&&e32_energy_protection_valid(&eng)},
             (E23Value){e17_iv_mj,same&&(e17_flags&E17_IV)!=0});
         limit_react();limit_power();
     }
@@ -1040,9 +1040,12 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         if(raw_valid&&(scale_mask&1u)){
             valid|=1u;sw_put32(p+52,scaled[0]);sw_put32(p+36,raw_ms);
         }
-        if(ctl.state==E10_RUNNING&&width_ticks_last){
-            valid|=1u<<11;sw_put32(p+96,(width_ticks_last+75u)/150u);
-            if(period_ticks_last){valid|=1u<<12;sw_put32(p+100,(uint32_t)(15000000000ULL/period_ticks_last));}
+        /* Width is a completed edge-to-edge measurement, not an output state. */
+        uint32_t width=width_ticks_last,period=period_ticks_last;
+        uint16_t timing_valid=e32_timing_valid(fault,ctl.state==E10_RUNNING,width,period);
+        if(timing_valid){
+            valid|=timing_valid;sw_put32(p+96,(width+75u)/150u);
+            if(timing_valid&(1u<<12))sw_put32(p+100,(uint32_t)(15000000000ULL/period));
             if(!(valid&1u)||(uint32_t)(last_ms-pulse_ms)>(uint32_t)(last_ms-raw_ms))sw_put32(p+36,pulse_ms);
         }
         sw_put16(p+26,valid);

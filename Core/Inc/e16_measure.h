@@ -27,12 +27,26 @@ static inline E16Measure e16_measure(const E13Config *c,uint16_t pre,uint16_t po
         if(c->iref)r.flags|=E16_I_GAIN;
     }
     if((r.flags&(E16_PRE|E16_POST))==(E16_PRE|E16_POST)&&r.post_dv>r.pre_dv)r.flags|=E16_RISING_V;
-    if(n&&(r.flags&(E16_PRE|E16_POST|E16_CAP|E16_PRE_EST|E16_POST_EST|E16_RISING_V))==(E16_PRE|E16_POST|E16_CAP)){
+    const uint16_t required=E16_PRE|E16_POST|E16_CAP;
+    if(n&&(r.flags&(required|E16_PRE_EST|E16_POST_EST))==required){
+        /* Only a one-code rise from the observed calibrated zero floor.
+         * The combined ENERGY + RISING_V flags mean a display-only zero.
+         * Do not generalize this to nonzero voltage or larger rises. */
+        if(r.flags&E16_RISING_V){
+            if(pre==0u&&post==1u&&r.pre_dv==0u&&r.post_dv<=3u)r.flags|=E16_ENERGY;
+            return r;
+        }
         uint32_t diff=(uint32_t)r.pre_dv*r.pre_dv-(uint32_t)r.post_dv*r.post_dv;
         r.energy_mj=(uint32_t)(((uint64_t)c->cap*diff+100000u)/200000u);
         r.flags|=E16_ENERGY;
     }
     return r;
+}
+static inline bool e32_energy_uncertain(const E16Measure *m){
+    return (m->flags&(E16_ENERGY|E16_RISING_V))==(E16_ENERGY|E16_RISING_V);
+}
+static inline bool e32_energy_protection_valid(const E16Measure *m){
+    return (m->flags&(E16_ENERGY|E16_RISING_V))==E16_ENERGY;
 }
 /* Non-overlapping 1 s scan-domain windows. Assign each complete pulse
  * to its falling boundary, not its start. Incomplete/invalid windows
@@ -52,3 +66,4 @@ static inline void e16_add_pulse(E16Window *w,uint32_t edge,const E16Measure *m)
     if(m->flags&E16_ENERGY)w->sum_mj+=m->energy_mj;else ++w->bad;
 }
 #endif
+
