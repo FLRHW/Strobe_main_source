@@ -1,6 +1,10 @@
+# E32 — CI passed, hardware validation pending (2026-12-28)
+
+Source commit `3162fdecf6a06cc946172a128275b8020140d509`; [GitHub Actions run 52366125634](https://github.com/FLRHW/Strobe_main_source/actions/runs/52366125634) passed host regression tests and target build. FLASH 50268/53248 B (2980 free); SRAM 30968/32768 B (1800 free). No compiler warnings observed in job log. E32 source is ready for logic-only hardware validation per `docs/E32_TEST.md`. No release approval yet; HV validation and overnight soak remain deferred.
+
 # E32 — 2026-12-28
 
-Branch `dev2-check/e32`. Main 2.0.12; Main capabilities remain 00FFH. E31 A/B, three-profile soak and collector WARN/LIMIT/DISARM/blanking behavior passed on hardware (D3 pulse visibly shortened but width display blank after disarm). E32 is not hardware validated yet. Local regressions pass; target CI pending.
+Branch `dev2-check/e32`. Main 2.0.12; Main capabilities remain 00FFH. E31 A/B, three-profile soak and collector WARN/LIMIT/DISARM/blanking behavior passed on hardware (D3 pulse visibly shortened but width display blank after disarm). E32 is not hardware validated yet. Local regressions and target CI passed.
 
 E32 changes: remember last SET page across top-level navigation; display NO UART LINK; retain the last completed pulse width after disarm while link is fresh and no Main fault, frequency unavailable when inhibited; narrowly correct raw BUS 0→1 count / calibrated 0→≤0.3 V to zero for capacitor energy and rolling power display only. The combined energy/rising-voltage flags mark this estimate and energy/power protection and residual prediction still treat it as invalid; no safety relaxation. Other invalid data stays invalid. Collector policy unchanged. USB validation supports --e32; overnight deferred by user.
 
