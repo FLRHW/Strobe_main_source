@@ -1,3 +1,7 @@
+## E30 target CI passed — 2026-12-28
+
+Exact source commit `93f586b1d0a581c354bbae7e5ce919cde0ac56f9`, [Actions 52345569617](https://github.com/FLRHW/Strobe_main_source/actions/runs/52345569617): all native regressions, pinned Arm target compile/link and memory checks PASS, zero compiler/linker warnings. Linker FLASH 52,772 / 53,248 B (476 B free); static RAM 30,968 / 32,768 B (1,800 B free) (not runtime peak stack). Main has only 476 B flash remaining, prioritize size reduction before significant additional code. E30 paired logic-only flash candidate ready for tests in E30_TEST.md; physical acquisition deadline/cutoff and displayed peaks remain unvalidated. Intermittent energy/power invalidity has diagnostic instrumentation, not proven fixed. No HV release. Overnight deferred.
+
 # E30 paired firmware — 2026-12-28
 
 HMI 2.1.14 / Main 2.0.10, caps 00FFH. Branch dev2-check/e30 on both repositories. Paired logic-only validation candidate; do not mix with E29 or downgrade while relying on E30 limit settings. This is not an HV release.
