@@ -1,3 +1,7 @@
+## E31 collector D2 — 2026-12-28
+
+Owner reports 107 us MEAS width, VCOL ON unavailable, OFF 15.2–15.5 V, pulses continue; screenshot image(20261228-190139).png confirms approximately 107 us LAMP_EN width. Owner typed D1 again directly after D2 LIMIT instructions, interpreted as D2 subject to correction. D2 cutoff/repetition matches E30; VCOL ON unavailable on truncated pulse and scope transient clipped, accuracy not established. D3/D4 pending.
+
 ## E31 collector D1 — 2026-12-28
 
 Owner reports WARN: MEAS width 1.001 ms, VCOL ON 1.8–2.0 V, OFF 2.5–2.8 V, pulses continue. Scope image(20261228-185959).png confirms approximately 1 ms LAMP_EN width. Same observed reaction/voltage readings as E30 C1. D1 PASS; D2–D4 pending. No HV release.
