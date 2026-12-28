@@ -1,6 +1,7 @@
 #ifndef E26_NV_H
 #define E26_NV_H
 #include "e26_journal.h"
+#include "e27_flash_flags.h"
 extern const uint8_t _e26_nv_start[];
 static E26Journal journal;
 static bool e26_geometry(void){
@@ -15,14 +16,18 @@ static bool e26_unlock(void){
     if(!nv_wait())return false;
     if(FLASH->CR&FLASH_CR_LOCK){FLASH->KEYR=0x45670123u;FLASH->KEYR=0xcdef89abu;}
     FLASH->SR=NV_ERRORS|FLASH_SR_EOP;
-    return !(FLASH->CR&FLASH_CR_LOCK);
+    if(FLASH->CR&FLASH_CR_LOCK)return false;
+    FLASH->CR=e27_flash_begin_cr(FLASH->CR);
+    return true;
 }
 static bool e26_finish(void){
-    bool ok=nv_wait()&&!(FLASH->SR&NV_ERRORS)&&(FLASH->SR&FLASH_SR_EOP);
+    bool ready=nv_wait();
+    bool ok=e27_flash_completed(ready,FLASH->CR,FLASH->SR,NV_ERRORS);
     FLASH->SR=NV_ERRORS|FLASH_SR_EOP;return ok;
 }
 static void e26_lock(uint32_t mask){
-    FLASH->CR|=FLASH_CR_LOCK;NVIC_ClearPendingIRQ(FLASH_IRQn);__set_PRIMASK(mask);
+    FLASH->CR=e27_flash_end_cr(FLASH->CR)|FLASH_CR_LOCK;
+    NVIC_ClearPendingIRQ(FLASH_IRQn);__DSB();__ISB();__set_PRIMASK(mask);
 }
 static bool e26_erase_flash(void *ctx,unsigned page){
     (void)ctx;
