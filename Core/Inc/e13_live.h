@@ -2,6 +2,7 @@
 #define E13_LIVE_H
 /* E13 multipoint measurement-only calibration protocol; no supply actuation. */
 #define SW_E10 1
+#include "e03_sync.h"
 #include "e07_shadow.h"
 #include "e05c_results.h"
 #include "e13_cal.h"
@@ -28,8 +29,8 @@ static inline int e10_after(uint32_t a,uint32_t b){return (int32_t)(a-b)>0;}
 static inline int e10_before(uint32_t a,uint32_t b){return (int32_t)(a-b)<0;}
 typedef struct {uint32_t cycles,ms;} E10Clock;
 static inline uint32_t e10_clock(E10Clock *c,uint32_t now){
-    uint32_t n=(now-c->cycles)/150000u;
-    c->cycles+=n*150000u;c->ms+=n;return c->ms;
+    uint32_t n=(now-c->cycles)/SYNC_CYCLES_MS;
+    c->cycles+=n*SYNC_CYCLES_MS;c->ms+=n;return c->ms;
 }
 /* Irrespective of the previous link or user state, a new HELLO can only
  * establish inhibited ownership. Explicit ARM needs a current configured ID. */

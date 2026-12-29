@@ -2,10 +2,18 @@
 #ifndef E03_SYNC_H
 #define E03_SYNC_H
 #include <stdint.h>
-#define SYNC_CLOCK 150000000u
+#define SYNC_CLOCK 170000000u
+#define SYNC_CYCLES_US (SYNC_CLOCK/1000000u)
+#define SYNC_CYCLES_MS (SYNC_CLOCK/1000u)
+#define SYNC_TIMER_DIV 4u
+#define SYNC_TIMER_HZ (SYNC_CLOCK/SYNC_TIMER_DIV)
+#define SYNC_TIMER_4US (4u*SYNC_TIMER_HZ/1000000u)
 #define SYNC_RATE 500000u
-#define SYNC_PERIOD 300u
+#define SYNC_PERIOD (SYNC_CLOCK/SYNC_RATE)
 #define SYNC_HALF 256u
+#define SYNC_BLOCK_CYCLES (SYNC_PERIOD*SYNC_HALF)
+_Static_assert(SYNC_CLOCK%SYNC_RATE==0u && SYNC_TIMER_HZ<=UINT32_MAX/100u,"clock arithmetic");
+_Static_assert(SYNC_BLOCK_CYCLES==87040u,"512 us acquisition deadline");
 #define SYNC_RING 512u
 #define SYNC_WORDS (SYNC_RING*3u)
 #define SYNC_MIRROR 1024u
@@ -13,13 +21,13 @@
 typedef struct {uint32_t high,low,period,width;} SyncPlan;
 static inline int sync_plan(uint32_t chz,uint32_t us,SyncPlan *p)
 {
-    /* Existing dev2 static limits and integer cap, including TICK_ADJ=15.
+    /* Existing dev2 static limits and integer cap, including the 400 ns timer compensation (17 ticks).
        Reject rather than change the supplied experiment profile. */
     if(chz<5u || chz>20000u || us<10u || us>800000u ||
        us>50u*(1000000u/chz)) return 0;
-    uint32_t h=375u*us/10u+15u;
-    uint32_t l=3750000000u/chz-h;
-    *p=(SyncPlan){h,l,(h+l+2u)*4u,(h+1u)*4u};
+    uint32_t h=(SYNC_TIMER_HZ/500000u)*us/2u+SYNC_TIMER_HZ/2500000u;
+    uint32_t l=(SYNC_TIMER_HZ*100u)/chz-h;
+    *p=(SyncPlan){h,l,(h+l+2u)*SYNC_TIMER_DIV,(h+1u)*SYNC_TIMER_DIV};
     return 1;
 }
 /* Extend timer-trigger count around a published completed scan frontier.
@@ -36,6 +44,6 @@ static inline uint32_t sync_dma_lag(uint16_t count,uint32_t remaining)
 }
 static inline int sync_phase_clear(uint32_t lo,uint32_t hi,uint32_t confirm)
 {
-    return lo>=12u && lo<=hi && hi<=confirm && confirm<=287u;
+    return lo>=(12u*SYNC_PERIOD+299u)/300u && lo<=hi && hi<=confirm && confirm<=287u*SYNC_PERIOD/300u;
 }
 #endif

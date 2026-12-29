@@ -6,8 +6,8 @@ static uint16_t volt(const void *ctx,uint32_t code){(void)ctx;return (uint16_t)(
 static uint16_t bad(const void *ctx,uint32_t code){(void)ctx;return code==10?0:volt(ctx,code);}
 int main(void){
     uint16_t upper=0;
-    assert(e29_gate_tick(0)==75u);
-    assert(e29_gate_tick(1)==113u);
+    assert(e29_gate_tick(0)==85u);
+    assert(e29_gate_tick(1)==128u);
     assert(e29_window(375,0));
     assert(!e29_window(375,10));
     assert(!e29_window(0,0));

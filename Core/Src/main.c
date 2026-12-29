@@ -161,10 +161,10 @@ void record_edge(uint32_t rising,uint32_t tlo,uint32_t thi,uint32_t plo,
     } else {
         ext(thi-rise_stamp,&edge.width_min,&edge.width_max);++edge.falls;
     }
-    uint32_t clear=sync_phase_clear(plo,phi,check) && dt<200u;
+    uint32_t clear=sync_phase_clear(plo,phi,check) && dt<(200u*SYNC_PERIOD+299u)/300u;
     uint32_t span=(phi+SYNC_PERIOD-plo)%SYNC_PERIOD;
     if(span>edge.phase_bracket_max)edge.phase_bracket_max=span;
-    if(clear){++edge.phase_clear;++edge.phase_bins[plo/30u];}
+    if(clear){++edge.phase_clear;++edge.phase_bins[plo/(SYNC_PERIOD/10u)];}
     else ++edge.phase_ambiguous;
     if(active_adc) {
         uint32_t f=frontier;
@@ -188,14 +188,14 @@ static inline void col_begin(void){
     if(!e29_window(high_arr,limit_store.settings.blank_us))return;
     col_result=COL_INVALID; /* feasible but missed runtime gate is NOT a configured bypass */
     uint32_t tick=TIM2->CNT+e29_gate_tick(limit_store.settings.blank_us);
-    if(tick>=high_arr-150u)return;
+    if(tick>=high_arr-SYNC_TIMER_4US)return;
     TIM2->CCR1=tick;TIM2->SR=~TIM_SR_CC1IF;TIM2->DIER|=TIM_DIER_CC1IE;
 }
 static inline void col_complete(void){
     if(!limit_store.settings.col_dv)return;
     if(col_gate_open&&col_result!=COL_TRIP){
         if(ADC2->ISR&ADC_ISR_AWD1)col_result=COL_TRIP;
-        else if((uint32_t)(DWT->CYCCNT-col_gate_cycle)>=600u)col_result=COL_CLEAR;
+        else if((uint32_t)(DWT->CYCCNT-col_gate_cycle)>=4u*SYNC_CYCLES_US)col_result=COL_CLEAR;
     }
     col_gate_off();
     if((col_result==COL_TRIP||col_result==COL_INVALID)&&(limit_store.settings.policy&4u))col_stop_now();
@@ -282,15 +282,15 @@ void sync_tim2_irq(void)
             period_ticks_last=hi-rise_stamp;ext(period_ticks_last,&edge.period_min,&edge.period_max);
             uint32_t d=e08_distance(period_ticks_last,required_period);
             ++timing.period_checked;if(d>timing.max_period_error)timing.max_period_error=d;
-            if(d>300u)++timing.period_bad;
+            if(d>SYNC_PERIOD)++timing.period_bad;
         }
-        period_valid=1;required_period=4u*(high_arr+low_arr+2u);
-        required_width=4u*(high_arr+1u);
+        period_valid=1;required_period=SYNC_TIMER_DIV*(high_arr+low_arr+2u);
+        required_width=SYNC_TIMER_DIV*(high_arr+1u);
     }else{
         width_ticks_last=hi-rise_stamp;
         uint32_t d=e08_distance(width_ticks_last,required_width);
         ++timing.width_checked;if(d>timing.max_width_error)timing.max_width_error=d;
-        if(d>300u)++timing.width_bad;
+        if(d>SYNC_PERIOD)++timing.width_bad;
 
     }
     if(TIM2->ARR!=(rising?high_arr:low_arr))++timing.arr_bad;
@@ -1055,8 +1055,8 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         uint32_t width=width_ticks_last,period=period_ticks_last;
         uint16_t timing_valid=e32_timing_valid(fault,ctl.state==E10_RUNNING,width,period);
         if(timing_valid){
-            valid|=timing_valid;sw_put32(p+96,(width+75u)/150u);
-            if(timing_valid&(1u<<12))sw_put32(p+100,(uint32_t)(15000000000ULL/period));
+            valid|=timing_valid;sw_put32(p+96,(width+SYNC_CYCLES_US/2u)/SYNC_CYCLES_US);
+            if(timing_valid&(1u<<12))sw_put32(p+100,(uint32_t)((100ULL*SYNC_CLOCK)/period));
             if(!(valid&1u)||(uint32_t)(last_ms-pulse_ms)>(uint32_t)(last_ms-raw_ms))sw_put32(p+36,pulse_ms);
         }
         sw_put16(p+26,valid);
@@ -1199,8 +1199,8 @@ static void timer_config(const SyncPlan *p)
     NVIC_DisableIRQ(TIM2_IRQn);
     LL_APB1_GRP1_ForceReset(LL_APB1_GRP1_PERIPH_TIM2|LL_APB1_GRP1_PERIPH_TIM3|LL_APB1_GRP1_PERIPH_TIM4);
     LL_APB1_GRP1_ReleaseReset(LL_APB1_GRP1_PERIPH_TIM2|LL_APB1_GRP1_PERIPH_TIM3|LL_APB1_GRP1_PERIPH_TIM4);
-    TIM2->PSC=3;TIM2->ARR=p->low;TIM2->EGR=TIM_EGR_UG;TIM2->SR=0;
-    /* no ARR preload, same 37.5 MHz timer counter as dev2 */
+    TIM2->PSC=SYNC_TIMER_DIV-1u;TIM2->ARR=p->low;TIM2->EGR=TIM_EGR_UG;TIM2->SR=0;
+    /* no ARR preload, 42.5 MHz timer counter, unchanged ARR-update ordering */
     TIM2->CNT=p->low;
     TIM3->PSC=0;TIM3->ARR=SYNC_PERIOD-1u;TIM3->EGR=TIM_EGR_UG;TIM3->SR=0;
     TIM3->CR2=LL_TIM_TRGO_UPDATE;
@@ -1419,14 +1419,17 @@ void SystemClock_Config(void)
   {
   }
   LL_PWR_SetRegulVoltageScaling(LL_PWR_REGU_VOLTAGE_SCALE1);
+  while(LL_PWR_IsActiveFlag_VOS()) {}
+  LL_PWR_EnableRange1BoostMode();
+  while(LL_PWR_IsActiveFlag_VOS()) {}
   LL_RCC_HSE_Enable();
    /* Wait till HSE is ready */
   while(LL_RCC_HSE_IsReady() != 1)
   {
   }
 
-  LL_RCC_PLL_ConfigDomain_SYS(LL_RCC_PLLSOURCE_HSE, LL_RCC_PLLM_DIV_5, 75, LL_RCC_PLLR_DIV_2);
-  LL_RCC_PLL_ConfigDomain_ADC(LL_RCC_PLLSOURCE_HSE, LL_RCC_PLLM_DIV_5, 75, LL_RCC_PLLP_DIV_3);
+  LL_RCC_PLL_ConfigDomain_SYS(LL_RCC_PLLSOURCE_HSE, LL_RCC_PLLM_DIV_5, 85, LL_RCC_PLLR_DIV_2);
+  LL_RCC_PLL_ConfigDomain_ADC(LL_RCC_PLLSOURCE_HSE, LL_RCC_PLLM_DIV_5, 85, LL_RCC_PLLP_DIV_3);
   LL_RCC_PLL_EnableDomain_SYS();
   LL_RCC_PLL_EnableDomain_ADC();
   LL_RCC_PLL_Enable();
@@ -1435,24 +1438,24 @@ void SystemClock_Config(void)
   {
   }
 
-  LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL);
   LL_RCC_SetAHBPrescaler(LL_RCC_SYSCLK_DIV_2);
+  LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL);
    /* Wait till System clock is ready */
   while(LL_RCC_GetSysClkSource() != LL_RCC_SYS_CLKSOURCE_STATUS_PLL)
   {
   }
 
   /* Insure 1us transition state at intermediate medium speed clock*/
-  for (__IO uint32_t i = (170 >> 1); i !=0; i--);
+  for (__IO uint32_t i = SYNC_CYCLES_US/2u; i !=0; i--);
 
   /* Set AHB prescaler*/
   LL_RCC_SetAHBPrescaler(LL_RCC_SYSCLK_DIV_1);
   LL_RCC_SetAPB1Prescaler(LL_RCC_APB1_DIV_1);
   LL_RCC_SetAPB2Prescaler(LL_RCC_APB2_DIV_1);
 
-  LL_Init1msTick(150000000);
+  LL_Init1msTick(SYNC_CLOCK);
 
-  LL_SetSystemCoreClock(150000000);
+  LL_SetSystemCoreClock(SYNC_CLOCK);
 }
 
 

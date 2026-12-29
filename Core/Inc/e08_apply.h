@@ -3,6 +3,7 @@
 #ifndef E08_APPLY_H
 #define E08_APPLY_H
 #include "e07_shadow.h"
+#include "e03_sync.h"
 #define E08_MAIN_VERSION 7u
 #define E08_HMI_VERSION 5u
 #define E08_USB_BOOT 0xe0800000u
@@ -56,7 +57,7 @@ static inline uint32_t e08_distance(uint32_t a,uint32_t b){return a>b?a-b:b-a;}
 static inline int e08_timing_ok(const E08Timing *t,unsigned profile,uint32_t pulses){
     if(!pulses||t->width_checked!=pulses||t->period_checked!=pulses-1u||
        t->width_bad||t->period_bad||t->arr_bad||t->stage_bad||
-       t->max_width_error>300u||t->max_period_error>300u||
+       t->max_width_error>SYNC_PERIOD||t->max_period_error>SYNC_PERIOD||
        t->base_pulses+t->alternate_pulses!=pulses)return 0;
     if(!profile)return !t->applied_mask&&!t->commits&&!t->timing_changes&&!t->alternate_pulses;
     if(t->applied_mask!=15u||t->commits!=4u||t->last_id!=4u)return 0;

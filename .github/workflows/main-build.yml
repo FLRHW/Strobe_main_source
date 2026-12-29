@@ -113,6 +113,10 @@ jobs:
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e33_measure.c -o "$RUNNER_TEMP/test-e33"
           "$RUNNER_TEMP/test-e33"
+      - name: E34 170 MHz timing and clock regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e34_clock.c -o "$RUNNER_TEMP/test-e34"
+          "$RUNNER_TEMP/test-e34"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

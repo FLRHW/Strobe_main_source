@@ -52,16 +52,16 @@ static void setup(uint32_t policy){
 }
 int main(void){
     setup(4);col_gate_open=adc.ISR=0;tim2.CNT=0;tim2.DIER=0;
-    high_arr=e29_gate_tick(100)+200;col_begin();
+    high_arr=e29_gate_tick(100)+SYNC_TIMER_4US+50u;col_begin();
     assert(col_result==COL_INVALID&&tim2.CCR1==e29_gate_tick(100)&&(tim2.DIER&TIM_DIER_CC1IE));
     setup(4);col_gate_open=adc.ISR=0;tim2.CNT=51;tim2.DIER=0;
-    high_arr=e29_gate_tick(100)+200;col_begin();
+    high_arr=e29_gate_tick(100)+SYNC_TIMER_4US+50u;col_begin();
     assert(col_result==COL_INVALID&&!tim2.DIER);col_complete();assert(stop_calls==1);
     setup(4);col_gate_open=adc.ISR=0;tim2.CNT=0;tim2.DIER=0;
-    high_arr=e29_gate_tick(100)+149;col_begin();
+    high_arr=e29_gate_tick(100)+SYNC_TIMER_4US-1u;col_begin();
     assert(col_result==COL_NO_WINDOW&&!tim2.DIER);col_complete();assert(!stop_calls);
     setup(E30_COL_WARN);col_gate_open=adc.ISR=0;tim2.CNT=51;tim2.DIER=0;
-    high_arr=e29_gate_tick(100)+200;col_begin();col_complete();
+    high_arr=e29_gate_tick(100)+SYNC_TIMER_4US+50u;col_begin();col_complete();
     assert(col_result==COL_INVALID&&!stop_calls);
     setup(E30_COL_WARN);ADC1_2_IRQHandler();
     assert(col_result==COL_TRIP&&col_trip_raw==12&&outen&&gpio.IDR&&tim2.ARR==high_arr&&!falls&&!stop_calls);

@@ -1,5 +1,6 @@
 #ifndef E13_NV_H
 #define E13_NV_H
+#include "e03_sync.h"
 #include "e13_cal.h"
 /* Dedicated last 2 KiB, append-only; never erase in firmware. A full page
  * rejects saves until deliberately erased by a maintenance operation.
@@ -79,7 +80,7 @@ static void nv_load(E13Config *c){
 #define NV_ERRORS (FLASH_SR_OPERR|FLASH_SR_PROGERR|FLASH_SR_WRPERR|FLASH_SR_PGAERR|FLASH_SR_SIZERR|FLASH_SR_PGSERR|FLASH_SR_MISERR|FLASH_SR_FASTERR|FLASH_SR_RDERR|FLASH_SR_OPTVERR)
 static bool nv_wait(void){
     uint32_t start=DWT->CYCCNT;
-    while(FLASH->SR&FLASH_SR_BSY)if(DWT->CYCCNT-start>15000000u)return false;
+    while(FLASH->SR&FLASH_SR_BSY)if(DWT->CYCCNT-start>(SYNC_CLOCK/10u))return false;
     return true;
 }
 /* Independent capacitor journal: each doubleword is self-validating.

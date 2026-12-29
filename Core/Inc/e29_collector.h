@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "e25_limits.h"
+#include "e03_sync.h"
 enum {COL_OFF,COL_CLEAR,COL_TRIP,COL_NO_WINDOW,COL_INVALID};
 static inline void e29_observation(E25Runtime *r,E25Settings x,uint32_t result){
     if(result==COL_OFF)return;
@@ -16,15 +17,15 @@ static inline void e29_observation(E25Runtime *r,E25Settings x,uint32_t result){
     if(result==COL_INVALID){r->invalid_active|=E29_COL;r->invalid_latched|=E29_COL;}
     else r->invalid_active&=(uint8_t)~E29_COL;
 }
-/* Pure timing/threshold functions. TIM2 ticks at 37.5 MHz, ADC scans every
+/* Pure timing/threshold functions. TIM2 ticks at 42.5 MHz, ADC scans every
  * 2 us. Guard after the requested blanking excludes a conversion begun
  * before the gate. Four further us minimum for a complete observation.
  * This margin is provisional until measured on the target. */
 static inline uint32_t e29_gate_tick(uint32_t blank_us){
-    return ((blank_us+2u)*75u+1u)/2u;
+    return ((blank_us+2u)*(SYNC_TIMER_HZ/500000u)+1u)/2u;
 }
 static inline bool e29_window(uint32_t high_arr,uint32_t blank_us){
-    return blank_us<=E30_BLANK_MAX_US&&high_arr>=e29_gate_tick(blank_us)+150u;
+    return blank_us<=E30_BLANK_MAX_US&&high_arr>=e29_gate_tick(blank_us)+SYNC_TIMER_4US;
 }
 /* Conservative upper raw threshold, valid only on a monotonic calibrated
  * mapping covering the requested limit. ADC saturation is above threshold. */
