@@ -7,6 +7,7 @@
 #pragma GCC optimize ("O2")
 #include "e13_live.h"
 #include "e19_diag.h"
+#include "e39_contract.h"
 #include "e20_recovery.h"
 #include "e23_tx_pipe.h"
 #include "e26_tx.h"
@@ -816,7 +817,11 @@ static __attribute__((optimize("Os"))) void control_receive(const SWFrame *f){
     uint32_t op=sw_get32(p+4),peer=sw_get32(p+8),id=sw_get32(p+12),arg=sw_get32(p+16);
     if(!peer||peer!=f->boot||!id||save_pending)return;
     if(op==E10_HELLO){
-        if(!e05_zero(p+16,48))return;
+        if(arg!=E39_CONTRACT||!e05_zero(p+20,44)){
+            /* Unknown/legacy HELLO cannot establish ownership or prolong it. */
+            if(ctl.peer)lose_peer(D_HELLO);
+            return;
+        }
         if(fault)return;
         /* A HELLO, even from a reboot with the same token, cannot arm. */
         limit_owner=false;note_stop(D_HELLO);e15_exit(&arm);inhibit(E10_INHIBITED);e10_hello(&ctl,peer,id);ctl.state=E10_STOPPING;
@@ -1161,7 +1166,7 @@ static __attribute__((optimize("O2"))) void comm_service(void)
     if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_linkdiag,SYNC_CLOCK)){
         uint8_t p[64];e10_packet(p,E19_DIAG,ctl.peer,disarm_reason);
         for(unsigned i=0;i<8;++i)sw_put32(p+16+4*i,diag_rx[i]);
-        sw_put32(p+48,E19_MAIN_VERSION|(E19_MAIN_CAPS<<24));sw_put32(p+52,reset_csr);
+        sw_put32(p+48,E19_MAIN_VERSION|(E19_MAIN_CAPS<<24));sw_put32(p+52,reset_csr|(E39_CONTRACT<<16));
         sw_put32(p+56,disarm_ms);sw_put32(p+60,disarm_pulses);offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(11u);
