@@ -9,6 +9,8 @@
 _Static_assert(LINK_RX_N>=256u&&(LINK_RX_N&(LINK_RX_N-1u))==0u,"DMA ring power of 2");
 static volatile uint8_t link_rx_buf[LINK_RX_N];
 static volatile uint32_t link_rx_halves,link_rx_dma_bad;
+static volatile uint32_t link_dma_cause,link_dma_counts[4];
+static uint32_t link_uart_counts[4],link_uart_cause,link_snap_total,link_ring_total;
 static uint32_t link_rx_tail,link_rx_overruns,link_rx_hw_bad,link_rx_snap_bad,link_rx_peak;
 static inline void link_rx_gpio(void){
     LL_AHB2_GRP1_EnableClock(LL_AHB2_GRP1_PERIPH_GPIOB);
@@ -48,13 +50,17 @@ static inline void link_rx_start(void){
 }
 static inline void link_rx_handle_irq(void){
     uint32_t ht=LL_DMA_IsActiveFlag_HT4(DMA1),tc=LL_DMA_IsActiveFlag_TC4(DMA1);
-    if(LL_DMA_IsActiveFlag_TE4(DMA1)||ht==tc||((link_rx_halves&1u)?!tc:!ht))++link_rx_dma_bad;
+    
+    uint32_t cause=LL_DMA_IsActiveFlag_TE4(DMA1)?1u:ht==tc?(ht?4u:2u):((link_rx_halves&1u)?!tc:!ht)?8u:0u;
+    if(cause){++link_rx_dma_bad;link_dma_cause|=cause;for(unsigned i=0;i<4;++i)if(cause&(1u<<i))++link_dma_counts[i];}
     else ++link_rx_halves;
     LL_DMA_ClearFlag_GI4(DMA1);
 }
 static inline uint32_t link_rx_available(void){
-    if(LL_USART_IsActiveFlag_ORE(USART1)||LL_USART_IsActiveFlag_FE(USART1)||
-       LL_USART_IsActiveFlag_NE(USART1)||LL_USART_IsActiveFlag_PE(USART1)){
+    uint32_t flags=USART1->ISR&(USART_ISR_ORE|USART_ISR_FE|USART_ISR_NE|USART_ISR_PE);
+    if(flags){
+        const uint32_t bits[]={USART_ISR_ORE,USART_ISR_FE,USART_ISR_NE,USART_ISR_PE};
+        for(unsigned i=0;i<4;++i)if(flags&bits[i]){++link_uart_counts[i];link_uart_cause|=1u<<i;}
         ++link_rx_hw_bad;LL_USART_ClearFlag_ORE(USART1);LL_USART_ClearFlag_FE(USART1);
         LL_USART_ClearFlag_NE(USART1);LL_USART_ClearFlag_PE(USART1);
     }
@@ -66,11 +72,12 @@ static inline uint32_t link_rx_available(void){
         if(h!=h2||pending||((pos>=LINK_RX_HALF)!=(h&1u)))continue;
         uint32_t head=h*LINK_RX_HALF+(pos&(LINK_RX_HALF-1u));
         uint32_t n=head-link_rx_tail;
-        if(n>LINK_RX_N){++link_rx_overruns;return 0;}
+        if(n>LINK_RX_N){++link_rx_overruns;++link_ring_total;return 0;}
         if(n>link_rx_peak)link_rx_peak=n;
         return n;
     }
-    ++link_rx_snap_bad;return 0;
+    ++link_rx_snap_bad;++link_snap_total;return 0;
 }
 static inline uint8_t link_rx_byte(void){uint8_t b=link_rx_buf[link_rx_tail&(LINK_RX_N-1u)];++link_rx_tail;return b;}
 #endif
+

@@ -119,6 +119,7 @@ typedef struct {uint32_t min[3],max[3];uint64_t sum[3],sumsq[3];} Stats;
 static volatile uint16_t dma[SYNC_WORDS];
 static uint16_t mirror[SYNC_MIRROR][3];
 static volatile uint32_t frontier,active_adc;
+static uint32_t next_uart_detail,uart_cause,uart_cause_ms,first_uart_cause,uart_stop_cause;
 static uint32_t next_transport,next_timing,diag_pending,last_comm_cycles,comm_stage,last_comm_stage,max_entry_lag;
 static uint32_t late_stage,late_flags,late_count,late_frontier,late_timer,late_cycles,late_entry_lag,late_comm_cycles,late_comm_stage;
 static inline bool acq_ready(void){
@@ -802,6 +803,14 @@ static __attribute__((optimize("Os"))) void reply_cal(uint32_t id,uint32_t mask,
     }
     cal_pending=1;
 }
+static uint32_t arm_blockers(void){
+    return ((!history_ready||!raw_valid)?1u:0u)|(cal_wait||arm.calibration?2u:0u)|
+        (!e25_can_arm(limit_store.settings,limit_store.valid,iv_scale.valid)?4u:0u)|
+        (!(limit_owner||!e25_enabled(limit_store.settings))?8u:0u)|
+        (shadow.configured[3]!=nv.cap?16u:0u)|
+        (!shadow.configured_id||shadow.pending?32u:0u)|
+        (limit_store.settings.col_dv&&!(col_ready&&iv_scale.valid)?64u:0u);
+}
 static __attribute__((optimize("Os"))) void control_receive(const SWFrame *f){
     const uint8_t *p=f->p;
     uint32_t op=sw_get32(p+4),peer=sw_get32(p+8),id=sw_get32(p+12),arg=sw_get32(p+16);
@@ -831,7 +840,22 @@ static __attribute__((optimize("Os"))) void control_receive(const SWFrame *f){
         if(e15_confirm(&arm,peer,arg,token,last_ms,ready&&e05_zero(p+24,40)&&ctl.last_cmd==token&&ctl.cmd_op==E15_ARM_PREP)){
             ctl.state=E10_ARMED;clear_preview();status=E10_OK;
         }
-    }else if(op==E10_DISARM){
+    }
+#ifdef DEBUG
+    else if(op==44u){
+        /* Dedicated isolated-bench test, not a reset/arm bypass. No ACK
+         * from Main: the independent reset is the evidence. */
+        if(arg==0x57444737u&&e05_zero(p+20,44)&&ctl.state==E10_INHIBITED&&
+           !arm.calibration&&!arm.token&&!cal_wait&&!shadow.pending&&
+           !outen&&watchdog_safe()){
+            e15_revoke(&arm);
+            __disable_irq();
+            /* No foreground or interrupt can issue an edge or refresh. */
+            for(;;){__NOP();}
+        }
+    }
+#endif
+    else if(op==E10_DISARM){
         e15_revoke(&arm);
         if(e05_zero(p+16,48)){note_stop(D_COMMAND);inhibit(E10_INHIBITED);status=E10_OK;}
     }else if(op==E15_CAL_ENTER||op==E15_CAL_EXIT){
@@ -912,9 +936,19 @@ static __attribute__((optimize("O2"))) void link_poll(void)
         else {++diag_rx[D_TYPE];lose_peer(D_WIRE);}
     }
     (void)link_rx_available();
-    if(link_rx_hw_bad){if(ctl.peer&&!e20_recover(&rx_recovery,last_ms,E20_UART,link_rx_hw_bad))lose_peer(D_UART);link_rx_hw_bad=0;}
+    uint32_t hw_cause=link_uart_cause;
+    if(link_rx_hw_bad){
+        uart_cause=hw_cause;uart_cause_ms=last_ms;if(!first_uart_cause)first_uart_cause=uart_cause;
+        if(ctl.peer&&!e20_recover(&rx_recovery,last_ms,E20_UART,link_rx_hw_bad)){uart_stop_cause=uart_cause;lose_peer(D_UART);}
+        link_rx_hw_bad=link_uart_cause=0;
+    }
     if(link_rx_dma_bad||link_rx_overruns||link_rx_snap_bad){
-        if(ctl.peer)lose_peer(D_UART);
+        /* Stop RX IRQ before sampling and clearing its latched cause. */
+        NVIC_DisableIRQ(DMA1_Channel4_IRQn);
+        uart_cause=(link_dma_cause<<4)|(link_rx_snap_bad?256u:0u)|(link_rx_overruns?512u:0u);
+        uart_cause|=hw_cause;
+        uart_cause_ms=last_ms;link_dma_cause=0;if(!first_uart_cause)first_uart_cause=uart_cause;
+        if(ctl.peer){uart_stop_cause=uart_cause;lose_peer(D_UART);}
         link_rx_stop();link_rx_start();LL_GPIO_SetPinMode(GPIOB,LL_GPIO_PIN_6,LL_GPIO_MODE_ALTERNATE);rx_parser=(SWParser){0};
     }
     work.link_rx_peak=link_rx_peak;
@@ -1158,6 +1192,15 @@ static __attribute__((optimize("O2"))) void comm_service(void)
         offer(0,SW_CONTROL,p,0,now);
     }
     ACQ_YIELD(17u);
+    if(control_room(1u+E26_CONTROL_RESERVE)&&due(now,&next_uart_detail,SYNC_CLOCK)){
+        uint8_t p[64];e10_packet(p,41u,ctl.peer,uart_cause|(first_uart_cause<<16));
+        const uint32_t words[]={link_uart_counts[0],link_uart_counts[1],link_uart_counts[2],link_uart_counts[3],
+            link_dma_counts[0],link_dma_counts[1],link_dma_counts[2],link_dma_counts[3],
+            link_snap_total,link_ring_total,uart_cause_ms,arm_blockers()|(uart_stop_cause<<16)};
+        for(unsigned k=0;k<12u;++k)sw_put32(p+16+4*k,words[k]);
+        offer(0,SW_CONTROL,p,0,now);
+    }
+    ACQ_YIELD(18u);
     if(pulse_n&&(uint32_t)(now-pulse_since)>=SYNC_CLOCK/25u)pulse_flush(now);
     ACQ_YIELD(13u);
     if(wave_n&&(uint32_t)(now-wave_since)>=SYNC_CLOCK/25u)wave_flush(now);
@@ -1337,7 +1380,7 @@ static void run(void){
     if(!uart_start(E10_BAUD)){fault=S_UART;return;}
     if(!adc_arm()){fault=S_INIT;return;}
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
-    next_limits=last+7u*SYNC_CLOCK/8u;next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
+    next_uart_detail=last+SYNC_CLOCK/16u;next_limits=last+7u*SYNC_CLOCK/8u;next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
     watchdog_kick();E36Watchdog wdg={last_ms,frontier};
     for(;;){
