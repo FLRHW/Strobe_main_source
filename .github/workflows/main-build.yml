@@ -138,6 +138,11 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e40_reasons.c -o "$RUNNER_TEMP/test-e40"
           "$RUNNER_TEMP/test-e40"
 
+      - name: E40 independent physical-unit measurement reference regression
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e40_physical_reference.c -lm -o "$RUNNER_TEMP/test-e40-physical-ref"
+          "$RUNNER_TEMP/test-e40-physical-ref"
+
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
