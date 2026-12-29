@@ -128,6 +128,9 @@ jobs:
           python3 tests/test_e36_watchdog.py
           python3 tests/test_e37_watchdog.py
 
+      - name: E38 production DMA IRQ regression
+        run: python3 tests/test_e38_dma_irq.py
+
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

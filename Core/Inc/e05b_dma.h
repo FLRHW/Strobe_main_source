@@ -2,6 +2,7 @@
  * HT/TC epochs prevent a modulo-only pointer from silently losing a lap. */
 #ifndef E05B_DMA_H
 #define E05B_DMA_H
+#include "e27_dma_epoch.h"
 #ifndef LINK_RX_N
 #define LINK_RX_N 1024u
 #endif
@@ -49,12 +50,22 @@ static inline void link_rx_start(void){
     LL_DMA_EnableChannel(DMA1,LL_DMA_CHANNEL_4);LL_USART_EnableDMAReq_RX(USART1);
 }
 static inline void link_rx_handle_irq(void){
-    uint32_t ht=LL_DMA_IsActiveFlag_HT4(DMA1),tc=LL_DMA_IsActiveFlag_TC4(DMA1);
-    
-    uint32_t cause=LL_DMA_IsActiveFlag_TE4(DMA1)?1u:ht==tc?(ht?4u:2u):((link_rx_halves&1u)?!tc:!ht)?8u:0u;
-    if(cause){++link_rx_dma_bad;link_dma_cause|=cause;for(unsigned i=0;i<4;++i)if(cause&(1u<<i))++link_dma_counts[i];}
-    else ++link_rx_halves;
-    LL_DMA_ClearFlag_GI4(DMA1);
+    /* Same coherent snapshot and flag-clear ordering as HMI E27.
+     * An empty pending IRQ is diagnostic only; it cannot advance the epoch.
+     * Never clear GIF here: a new boundary can arrive after the snapshot. */
+    uint32_t observed=DMA1->ISR&(DMA_ISR_HTIF4|DMA_ISR_TCIF4|DMA_ISR_TEIF4);
+    uint32_t f=((observed&DMA_ISR_HTIF4)?E27_HT:0u)|
+               ((observed&DMA_ISR_TCIF4)?E27_TC:0u)|
+               ((observed&DMA_ISR_TEIF4)?E27_TE:0u);
+    if(observed)DMA1->IFCR=observed;
+    __DSB();
+    switch(e27_dma_classify(f,link_rx_halves)){
+    case E27_DMA_ADVANCE:++link_rx_halves;break;
+    case E27_DMA_EMPTY:++link_dma_counts[1];break;
+    case E27_DMA_TE:++link_dma_counts[0];link_dma_cause|=1u;++link_rx_dma_bad;break;
+    case E27_DMA_BOTH:++link_dma_counts[2];link_dma_cause|=4u;++link_rx_dma_bad;break;
+    case E27_DMA_PHASE:++link_dma_counts[3];link_dma_cause|=8u;++link_rx_dma_bad;break;
+    }
 }
 static inline uint32_t link_rx_available(void){
     uint32_t flags=USART1->ISR&(USART_ISR_ORE|USART_ISR_FE|USART_ISR_NE|USART_ISR_PE);
