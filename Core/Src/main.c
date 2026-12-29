@@ -17,6 +17,7 @@
 #include "e15_arm.h"
 #include "e16_measure.h"
 #include "e17_measure.h"
+#include "e41_tail.h"
 #include "e29_collector.h"
 #include "e09_live.h"
 #include "strobe_request.h"
@@ -521,14 +522,27 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     pulse_ms=last_ms;
     bool cap_ok=nv.generation&&pulse_config&&pulse_config==shadow.configured_id&&pulse_accepted==timing.accepted&&
         !shadow.pending&&shadow.configured[3]==nv.cap;
-    eng=e16_measure(&nv,pulse_pre,mirror[(boundary+3u)&(SYNC_MIRROR-1u)][0],
-        (uint16_t)pulse.ipeak,(uint16_t)pulse.col_peak,n,cap_ok);
+    uint32_t tail_count=frontier-boundary;
+    if(tail_count>SYNC_MIRROR)tail_count=0;
+    if(tail_count>E41_TAIL_SCANS)tail_count=E41_TAIL_SCANS;
+    if(edge_head-edge_tail>1u){
+        EdgeEvent next=edge_queue[(edge_tail+1u)&(E04_EDGE_CAP-1u)];
+        if(next.rising&&e10_before(next.boundary-2u,boundary+tail_count))
+            tail_count=e10_after(next.boundary-2u,boundary)?next.boundary-2u-boundary:0u;
+    }
+    E41Tail tail=e41_tail(&iv_pulse,&iv_scale,mirror,SYNC_MIRROR-1u,boundary,tail_count,(uint16_t)pulse.ipeak);
+    work.last_ipeak=tail.peak;
+    /* A missing residual is not a zero-energy measurement. Keep collector
+     * peak and guarded sample counts unchanged. */
+    eng=e16_measure(&nv,pulse_pre,tail.post,tail.peak,(uint16_t)pulse.col_peak,n,cap_ok);
+    if(!tail.post_ok)eng.flags&=~(E16_POST|E16_POST_EST|E16_ENERGY|E16_RISING_V);
+    if(!tail.tail_ok)eng.flags&=~(E16_I|E16_I_GAIN);
     eng_id=work.pulses_measured;
     e17_flags=(n<25u?E17_SHORT:0u)|(iv_scale.nominal?E17_NOMINAL:0u)|(iv_pulse.neg?E17_NEG:0u);
     e17_iv_mj=e17_pred_mj=0;e30_iv_bad=iv_pulse.bad;
-    e40_iv_status=(uint8_t)e40_iv_reason(&iv_pulse,n,e17_pulse_epoch==e17_history_epoch);
+    e40_iv_status=(uint8_t)e40_iv_reason(&iv_pulse,n+tail.n,e17_pulse_epoch==e17_history_epoch);
     e17_previous_n=residual.n;e17_previous_mean=e17_mean(&residual);
-    if(n==iv_pulse.n&&e17_pulse_epoch==e17_history_epoch&&e17_integral_mj(&iv_pulse,&e17_iv_mj))e17_flags|=E17_IV;
+    if(tail.tail_ok&&n+tail.n==iv_pulse.n&&e17_pulse_epoch==e17_history_epoch&&e17_integral_mj(&iv_pulse,&e17_iv_mj))e17_flags|=E17_IV;
     if((eng.flags&(E16_PRE|E16_PRE_EST|E16_CAP))==(E16_PRE|E16_CAP)&&
        e17_pulse_epoch==e17_history_epoch&&e17_predict(&residual,nv.cap,eng.pre_dv,&e17_pred_mj))e17_flags|=E17_PRED;
     if(e32_energy_protection_valid(&eng)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
@@ -543,7 +557,7 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     }
     /* Displayed maximum after blanking and acquisition guard. The actual
      * fast cutoff uses ADC2 watchdog, not this delayed block calculation.
-     * Off is sampled maximum over the next 100 us; BUS POST unchanged. */
+     * Off is sampled maximum over the next 100 us; independent of BUS POST. */
     e18_col_flags=e18_col_on=e18_col_off=0;
     if(nv.mask&4u){
         uint16_t on=(limit_store.settings.blank_us||limit_store.settings.col_dv)?

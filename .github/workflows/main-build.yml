@@ -143,6 +143,11 @@ jobs:
           gcc -O2 -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e40_physical_reference.c -lm -o "$RUNNER_TEMP/test-e40-physical-ref"
           "$RUNNER_TEMP/test-e40-physical-ref"
 
+      - name: E41 recorded ADC tail and residual replay
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e41_tail.c -o "$RUNNER_TEMP/test-e41"
+          "$RUNNER_TEMP/test-e41"
+
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
