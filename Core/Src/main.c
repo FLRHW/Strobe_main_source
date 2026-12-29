@@ -95,6 +95,7 @@ static uint32_t eng_id,e18_col_flags,e18_col_on,e18_col_off;
 static E17Scales iv_scale;
 static E17Integral iv_pulse;
 static E17History residual;
+static E35Next display_next;
 static E17Rolling rolling;
 static uint32_t e17_config,e17_accept,e17_peer,e17_flags,e17_iv_mj,e17_pred_mj,e17_previous_mean,e17_previous_n;
 static uint32_t e17_history_epoch,e30_iv_bad;
@@ -102,7 +103,7 @@ static void e17_context(uint32_t base){
     uint32_t id=shadow.pending?0:shadow.configured_id,accepted=timing.accepted;
     if(id!=e17_config||accepted!=e17_accept||ctl.peer!=e17_peer){
         e17_config=id;e17_accept=accepted;e17_peer=ctl.peer;
-        residual=(E17History){0};
+        residual=(E17History){0};display_next.present=false;
         e17_reset(&rolling,base,id&&ctl.peer?e17_window(shadow.configured[1]):0);
         ++e17_history_epoch;
         e25_epoch(&limits,limit_store.settings);
@@ -513,7 +514,7 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     if((eng.flags&(E16_PRE|E16_PRE_EST|E16_CAP))==(E16_PRE|E16_CAP)&&
        e17_pulse_epoch==e17_history_epoch&&e17_predict(&residual,nv.cap,eng.pre_dv,&e17_pred_mj))e17_flags|=E17_PRED;
     if(e32_energy_protection_valid(&eng)&&e17_pulse_epoch==e17_history_epoch)e17_residual(&residual,eng.post_dv);
-    else residual=(E17History){0};
+    else {residual=(E17History){0};display_next.present=false;}
     e17_push(&rolling,boundary,&eng,(e17_flags&E17_IV)!=0,e17_iv_mj);
     if(limit_store.settings.energy_mj||limit_store.settings.power_dw){
         bool same=cap_ok&&e17_pulse_epoch==e17_history_epoch;
@@ -605,6 +606,10 @@ static __attribute__((optimize("O2"))) void capture_service(void)
         return; /* bounded work per call */
     }
 }
+static inline void e35_capture_off(uint32_t scan){
+    if(ctl.state!=E10_RUNNING||!residual.n)return;
+    e35_next_capture(&display_next,&residual,e17_history_epoch,scan,mirror[scan&(SYNC_MIRROR-1u)][0]);
+}
 /* Classify one already copied half, deliberately one half behind frontier,
  * so edge metadata is published before any candidate scan is consumed. */
 static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
@@ -664,6 +669,10 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
             e33_integrate(&iv_pulse,&iv_scale,&mirror[i&(SYNC_MIRROR-1u)],stop-i,vce_skip);
             e04_accum_span(&pulse,&mirror[i&(SYNC_MIRROR-1u)],stop-i,
                            &work.sum_current,&work.sum_raw_product);
+        }else{
+            uint32_t scan;
+            if(e35_off_sample(i,stop,&scan))
+                e35_capture_off(scan);
         }
         /* Match E04 ordering: waveform records before the next edge,
          * with the edge itself handled before its boundary sample. */
@@ -977,15 +986,12 @@ static __attribute__((optimize("Os"))) void e17_packet(uint32_t now){
     if(rolling.ready)flags|=E17_READY;
     bool power=ok&&rolling.ready&&!rolling.bad&&!rolling.overflow;
     if(power)flags|=E17_POWER;
-    bool idle=!outen&&!pulse_active&&edge_tail==edge_head, bus_valid=false, predicted=false;
-    if(ok&&idle&&history_ready&&residual.n){
-        uint32_t raw=mirror[(frontier-1u)&(SYNC_MIRROR-1u)][0],mv;
-        bus_valid=raw*1000u<=nv.fit[0].p[nv.fit[0].n-1u].raw&&e13_scale(&nv.fit[0],raw*1000u,&mv);
-        if(bus_valid)predicted=e17_predict(&residual,nv.cap,(mv+50u)/100u,&next_mj);
-        if(predicted)flags|=E17_NEXT;
-    }
+    bool context=ok&&ctl.state==E10_RUNNING&&e17_accept==timing.accepted&&e17_peer==ctl.peer;
+    uint32_t reason=e35_next_value(&display_next,&nv.fit[0],nv.cap,e17_history_epoch,
+        frontier,shadow.configured[0],context,history_ready&&residual.n,&next_mj);
+    if(reason==E33_NEXT_OK)flags|=E17_NEXT;
     if(fault)flags=0;
-    flags|=e33_next_reason(ok,idle,history_ready,residual.n!=0,bus_valid,predicted)<<8;
+    flags|=reason<<8;
     const uint32_t words[]={nv.generation,flags,flags&E17_IV?e17_iv_mj:0,flags&E17_PRED?e17_pred_mj:0,
         e17_previous_mean,e17_previous_n,rolling.end,rolling.duration,rolling.n,rolling.bad,
         flags&E17_POWER?e17_power(&rolling):0,flags&E17_NEXT?next_mj:0};
@@ -1361,7 +1367,7 @@ static void run(void){
         if(!fault&&ctl.state==E10_ARMED){
             /* Same initial TIM2 setup as E09; no force-update during RUNNING. */
             TIM2->CR1=0;TIM2->ARR=low_arr;TIM2->CNT=low_arr;TIM2->SR=0;
-            residual=(E17History){0};++e17_history_epoch;
+            residual=(E17History){0};display_next.present=false;++e17_history_epoch;
             e25_epoch(&limits,limit_store.settings);
             stop_requested=finished=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
             ctl.state=E10_RUNNING;++timing.changes;pulse_start();

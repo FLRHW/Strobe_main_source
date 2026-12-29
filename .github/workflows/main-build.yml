@@ -117,6 +117,12 @@ jobs:
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e34_clock.c -o "$RUNNER_TEMP/test-e34"
           "$RUNNER_TEMP/test-e34"
+      - name: E35 NEXT E sample context and timer feasibility regression
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e35_next.c -o "$RUNNER_TEMP/test-e35"
+          "$RUNNER_TEMP/test-e35"
+          gcc -O2 -std=c11 -Wall -Wextra -Werror tests/test_e35_timer_study.c -o "$RUNNER_TEMP/e35-timer-study"
+          "$RUNNER_TEMP/e35-timer-study"
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |

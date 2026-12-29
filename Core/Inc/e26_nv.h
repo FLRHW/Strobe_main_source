@@ -63,7 +63,7 @@ static bool e26_program_flash(void *ctx,unsigned page,unsigned slot,const E26Rec
 }
 static bool e26_available(void){return e26_geometry()&&journal.seq!=UINT32_MAX;}
 static void e26_load(E13Config *c){
-    E26Snapshot x;
+    E26Snapshot x={0};
     if(e26_geometry()&&e26_scan_journal(&journal,&x,e26_read_flash,0)){
         *c=x.config;limit_store.settings=x.limits;limit_store.valid=x.valid;
     }else{

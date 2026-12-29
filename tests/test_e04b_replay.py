@@ -47,6 +47,17 @@ static void e17_context(uint32_t base){(void)base;}
  * journal have their own native tests. */
 static void limit_power(void){}
 static void limit_next_energy(void){}
+static const uint32_t boundaries[]={3,5,25,27,256,512,515,1024,1025,1536,1600,1602,1700,3000};
+static uint32_t replay_origin,replay_offset,off_samples;
+static void e35_capture_off(uint32_t scan){
+    assert(!pulse_active);
+    uint32_t i=scan-replay_origin;
+    for(unsigned j=0;j<sizeof boundaries/sizeof boundaries[0];j+=2u){
+        uint32_t rise=boundaries[j]+replay_offset,fall=boundaries[j+1u]+replay_offset;
+        assert(i<rise-2u||i>=fall+4u);
+    }
+    ++off_samples;
+}
 static void capture_on_edge(EdgeEvent e){(void)e;}
 static struct {uint32_t edge_order_bad; uint64_t sum_current,sum_raw_product;} work;
 
@@ -124,7 +135,7 @@ static void reference(uint32_t base){
  * and 64-bit sums, including aligned/wrapped halves, edge on a block
  * boundary, full-scale products, and 32-bit queue index rollover. */
 static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
-    static const uint32_t boundaries[]={3,5,25,27,256,512,515,1024,1025,1536,1600,1602,1700,3000};
+    replay_origin=origin;replay_offset=offset;off_samples=0;
     edge_head=edge_tail=UINT32_MAX-7u;
     for(unsigned i=0;i<sizeof boundaries/sizeof boundaries[0];++i){
         edge_queue[edge_head&(E04_EDGE_CAP-1u)]=(EdgeEvent){boundaries[i]+offset+origin,(i&1u)==0u,COL_OFF,(i&1u)&&i%3==0?3000u:UINT16_MAX};
@@ -144,6 +155,7 @@ static void run(uint32_t step,uint32_t offset,int fast,uint32_t origin){
         if(fast)work_block(base+origin);else reference(base+origin);
     }
     assert(!pulse_active && edge_head==edge_tail && !work.edge_order_bad);
+    if(fast)assert(off_samples>0);
 }
 int main(void){
     E13Config c={.mask=7};
@@ -177,7 +189,7 @@ int main(void){
     }
     }
     }
-    puts("E29 actual work_block replay matches per-scan reference, including blanking and scan index rollover");
+    puts("E35 actual work_block replay matches per-scan reference and captures only guarded off scans");
     return 0;
 }
 '''

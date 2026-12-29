@@ -1,6 +1,7 @@
 #ifndef E17_MEASURE_H
 #define E17_MEASURE_H
 #include "e16_measure.h"
+#include "e03_sync.h"
 /* Diagnostic only: no limit or actuation logic. 500k complete scans/s.
  * Piecewise calibration compiled at boot to Q16 decivolts/deciamps.
  * Only within calibrated ADC range. No per-scan divide or 64-bit scale. */
@@ -134,10 +135,14 @@ static inline void e17_residual(E17History *h,uint16_t dv){
     h->v[h->pos]=dv;h->sum+=dv;h->pos=(h->pos+1u)%E17_HIST;
 }
 static inline uint32_t e17_mean(const E17History *h){return h->n?(h->sum+h->n/2u)/h->n:0;}
-static inline bool e17_predict(const E17History *h,uint32_t cap,uint32_t bus,uint32_t *mj){
-    *mj=0;uint32_t post=e17_mean(h);
-    if(!h->n||!cap||cap>60000u||bus>10000u||post>bus)return false;
+static inline bool e17_predict_mean(uint32_t post,uint32_t cap,uint32_t bus,uint32_t *mj){
+    *mj=0;
+    if(!cap||cap>60000u||bus>10000u||post>bus)return false;
     *mj=(uint32_t)(((uint64_t)cap*(bus*bus-post*post)+100000u)/200000u);return true;
+}
+static inline bool e17_predict(const E17History *h,uint32_t cap,uint32_t bus,uint32_t *mj){
+    if(!h->n){*mj=0;return false;}
+    return e17_predict_mean(e17_mean(h),cap,bus,mj);
 }
 /* Frequency is centihertz. 1 s or two nominal periods, whichever longer.
  * Actual edge timestamps populate a trailing scan-domain window. */
@@ -148,6 +153,35 @@ static inline uint32_t e33_next_reason(bool context,bool idle,bool history,bool 
     if(!have_residual)return E33_NEXT_NO_HISTORY;
     if(!bus_valid)return E33_NEXT_BUS;
     return predicted?E33_NEXT_OK:E33_NEXT_RESIDUAL;
+}
+/* E35 display-only off-span snapshot. Capture from the already classified
+ * delayed half, not live GPIO state at telemetry time. Exclude four scans
+ * after the span start and three before its end; these exceed the edge
+ * guards even when the span begins/ends at an actual transition.
+ * No protection decision consumes this record. */
+typedef struct {uint32_t scan,epoch;uint16_t raw,post;bool present;} E35Next;
+static inline bool e35_off_sample(uint32_t first,uint32_t end,uint32_t *scan){
+    if(end-first<8u)return false;
+    *scan=end-3u;return true;
+}
+static inline void e35_next_capture(E35Next *s,const E17History *h,uint32_t epoch,uint32_t scan,uint16_t raw){
+    if(!h->n){s->present=false;return;}
+    *s=(E35Next){.scan=scan,.epoch=epoch,.raw=raw,.post=(uint16_t)e17_mean(h),.present=true};
+}
+static inline uint32_t e35_next_value(const E35Next *s,const E13Fit *fit,uint32_t cap,
+                                     uint32_t epoch,uint32_t frontier,uint32_t width_us,
+                                     bool context,bool history,uint32_t *mj){
+    *mj=0;
+    if(!context)return E33_NEXT_CONTEXT;
+    if(!history)return E33_NEXT_NO_HISTORY;
+    /* Max expected on interval plus 4 delayed half blocks (2.048 ms).
+     * Unsigned scan subtraction works across UINT32 rollover. */
+    uint32_t max_age=(width_us+1u)/2u+4u*SYNC_HALF;
+    if(!s->present||s->epoch!=epoch||frontier-s->scan>max_age)return E33_NEXT_BUSY;
+    uint32_t raw=(uint32_t)s->raw*1000u,mv;
+    if(fit->n<2u||fit->n>E13_POINTS||raw>fit->p[fit->n-1u].raw||!e13_scale(fit,raw,&mv))
+        return E33_NEXT_BUS;
+    return e17_predict_mean(s->post,cap,(mv+50u)/100u,mj)?E33_NEXT_OK:E33_NEXT_RESIDUAL;
 }
 static inline uint32_t e17_window(uint32_t chz){
     if(chz<5u||chz>29999u)return 0;
