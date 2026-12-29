@@ -2,6 +2,7 @@
 #include "main.h"
 #include "e03_sync.h"
 #include "e04_load.h"
+#include "e36_watchdog.h"
 #pragma GCC push_options
 #pragma GCC optimize ("O2")
 #include "e13_live.h"
@@ -145,6 +146,19 @@ static inline void col_stop_now(void){
 static volatile EdgeStats edge;
 static void lamp_low(void){LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);}
 static void dummy_low(void){LL_GPIO_ResetOutputPin(ST_LED_GPIO_Port,ST_LED_Pin);}
+static inline void watchdog_kick(void){IWDG->KR=0xaaaau;}
+static void watchdog_start(void){
+    /* Do not freeze the independent watchdog when the processor halts. */
+    DBGMCU->APB1FZR1&=~DBGMCU_APB1FZR1_DBG_IWDG_STOP;
+    IWDG->KR=0xccccu;IWDG->KR=0x5555u;
+    IWDG->PR=E36_IWDG_PRESCALER;IWDG->RLR=E36_IWDG_RELOAD;
+    IWDG->WINR=0xfffu;
+    while(IWDG->SR){} /* if update never completes, independent reset */
+    watchdog_kick();
+}
+static inline bool watchdog_safe(void){
+    return !(TIM2->CR1&TIM_CR1_CEN)&&!(GPIOA->IDR&LAMP_EN_Pin);
+}
 static inline void ext(uint32_t x,volatile uint32_t *lo,volatile uint32_t *hi)
 {
     if(x<*lo)*lo=x;
@@ -1325,6 +1339,7 @@ static void run(void){
     uint32_t last=DWT->CYCCNT;clock_ms.cycles=last;
     next_limits=last+7u*SYNC_CLOCK/8u;next_transport=last+5u*SYNC_CLOCK/8u;next_timing=last+3u*SYNC_CLOCK/8u;next_linkdiag=last+SYNC_CLOCK/8u;next_tele=next_diag=cap_next_tx=last;next_eng=last+SYNC_CLOCK/10u;next_e17=last+3u*SYNC_CLOCK/20u;next_e18=last+7u*SYNC_CLOCK/40u;TIM3->CR1=TIM_CR1_CEN;
     run_stats.status=S_RUNNING;
+    watchdog_kick();E36Watchdog wdg={last_ms,frontier};
     for(;;){
         if(!fault){
             run_stats.status=block(&run_stats,&a,&last);
@@ -1339,13 +1354,20 @@ static void run(void){
         comm_service();
         if(save_pending&&!fault){
             stop_timers();active_adc=0;raw_valid=0;scale_mask=0;
-            bool ok=adc_stop()&&!(GPIOA->IDR&LAMP_EN_Pin)&&e26_save(
-                save_pending==3?&nv:&nv_next,save_pending==3?limit_next:limit_store.settings,
-                save_pending==3||limit_store.valid);
+            bool ok=adc_stop()&&watchdog_safe();
+            if(ok){
+                /* Fresh budget for one bounded, output-inhibited journal append.
+                 * No refresh inside erase/program polling; interrupted append
+                 * is handled by the existing two-page journal. */
+                watchdog_kick();
+                ok=e26_save(save_pending==3?&nv:&nv_next,save_pending==3?limit_next:limit_store.settings,
+                            save_pending==3||limit_store.valid);
+            }
             if(ok&&save_pending!=3)nv=nv_next;
             save_result=ok?1u:2u;
             ctl.cmd_result=ok?E10_OK:E10_INVALID;
             uint32_t begin=DWT->CYCCNT;
+            if(watchdog_safe())watchdog_kick();
             /* Drain queued reports and publish verified save status, no new
                work; control_receive ignores commands during save. Reboot
                reestablishes fresh acquisition/ownership, never auto-arms. */
@@ -1354,6 +1376,7 @@ static void run(void){
                 tx_service();link_poll();
                 if(control_room(2u)&&due(now,&next_tele,SYNC_CLOCK/20u)){status_packet(now);nv_packet(now);}
                 tx_service();
+                if(e36_watchdog_due(&wdg,last_ms,frontier,false,watchdog_safe()))watchdog_kick();
             }
             NVIC_SystemReset();
         }
@@ -1372,6 +1395,11 @@ static void run(void){
             stop_requested=finished=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
             ctl.state=E10_RUNNING;++timing.changes;pulse_start();
         }
+        /* ADC progress plus completed foreground communication constitutes
+         * the healthy loop. A diagnosed fault stays latched and reportable
+         * only if timer stopped and physical pin is low. */
+        if(e36_watchdog_due(&wdg,last_ms,frontier,!fault&&active_adc,
+                            fault&&watchdog_safe()))watchdog_kick();
     }
 }
 int main(void)
@@ -1384,6 +1412,7 @@ int main(void)
     dummy_low();LL_GPIO_SetPinOutputType(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_OUTPUT_PUSHPULL);
     LL_GPIO_SetPinMode(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_MODE_OUTPUT);
     LL_GPIO_SetPinSpeed(ST_LED_GPIO_Port,ST_LED_Pin,LL_GPIO_SPEED_FREQ_HIGH);
+    watchdog_start();
     LL_APB1_GRP1_EnableClock(LL_APB1_GRP1_PERIPH_PWR);
     LL_APB2_GRP1_EnableClock(LL_APB2_GRP1_PERIPH_SYSCFG|LL_APB2_GRP1_PERIPH_USART1);
     /* Actual HMI link: idle TX until test UART enabled. Supply UART stays analog. */

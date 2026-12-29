@@ -123,6 +123,9 @@ jobs:
           "$RUNNER_TEMP/test-e35"
           gcc -O2 -std=c11 -Wall -Wextra -Werror tests/test_e35_timer_study.c -o "$RUNNER_TEMP/e35-timer-study"
           "$RUNNER_TEMP/e35-timer-study"
+      - name: E36 watchdog foreground progress and integration regression
+        run: python3 tests/test_e36_watchdog.py
+
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
@@ -185,21 +188,6 @@ jobs:
 
       - name: E33 linked symbols and stack inventory
         run: python3 scripts/e33_build_inventory.py "$RUNNER_TEMP/main-build"
-
-      - name: Compare Main size-optimised candidate (not selected firmware)
-        continue-on-error: true
-        run: |
-          python3 scripts/check_firmware_build.py --opt Os --out "$RUNNER_TEMP/main-size-candidate"
-          python3 - <<'PY_SIZE'
-          import json, os
-          from pathlib import Path
-          root=Path(os.environ["RUNNER_TEMP"])
-          base=json.loads((root/"main-build/BUILD_REPORT.json").read_text())
-          candidate=json.loads((root/"main-size-candidate/BUILD_REPORT.json").read_text())
-          line=f'Main size-only candidate -Os: {candidate["flash_image_bytes"]} B vs baseline {base["flash_image_bytes"]} B; not timing-tested or selected.'
-          print(line)
-          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:out.write(line+"\n")
-          PY_SIZE
 
       - name: Verify tracked files unchanged
         if: always()
