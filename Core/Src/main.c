@@ -101,6 +101,7 @@ static E35Next display_next;
 static E17Rolling rolling;
 static uint32_t e17_config,e17_accept,e17_peer,e17_flags,e17_iv_mj,e17_pred_mj,e17_previous_mean,e17_previous_n;
 static uint32_t e17_history_epoch,e30_iv_bad;
+static uint8_t e40_iv_status;
 static void e17_context(uint32_t base){
     uint32_t id=shadow.pending?0:shadow.configured_id,accepted=timing.accepted;
     if(id!=e17_config||accepted!=e17_accept||ctl.peer!=e17_peer){
@@ -525,6 +526,7 @@ static __attribute__((optimize("O2"))) void pulse_finish(uint32_t boundary)
     eng_id=work.pulses_measured;
     e17_flags=(n<25u?E17_SHORT:0u)|(iv_scale.nominal?E17_NOMINAL:0u)|(iv_pulse.neg?E17_NEG:0u);
     e17_iv_mj=e17_pred_mj=0;e30_iv_bad=iv_pulse.bad;
+    e40_iv_status=(uint8_t)e40_iv_reason(&iv_pulse,n,e17_pulse_epoch==e17_history_epoch);
     e17_previous_n=residual.n;e17_previous_mean=e17_mean(&residual);
     if(n==iv_pulse.n&&e17_pulse_epoch==e17_history_epoch&&e17_integral_mj(&iv_pulse,&e17_iv_mj))e17_flags|=E17_IV;
     if((eng.flags&(E16_PRE|E16_PRE_EST|E16_CAP))==(E16_PRE|E16_CAP)&&
@@ -1045,6 +1047,11 @@ static __attribute__((optimize("Os"))) void e17_packet(uint32_t now){
     if(reason==E33_NEXT_OK)flags|=E17_NEXT;
     if(fault)flags=0;
     flags|=reason<<8;
+    /* Keep existing bits/values unchanged; new upper nibbles explain
+       invalidity for diagnostics without affecting either protection path. */
+    flags|=(uint32_t)(eng_id?e40_iv_status:E40_EMPTY)<<16;
+    flags|=e40_power_reason(ok,&rolling,false)<<20;
+    flags|=e40_power_reason(ok&&(nv.mask&7u)==7u,&rolling,true)<<24;
     const uint32_t words[]={nv.generation,flags,flags&E17_IV?e17_iv_mj:0,flags&E17_PRED?e17_pred_mj:0,
         e17_previous_mean,e17_previous_n,rolling.end,rolling.duration,rolling.n,rolling.bad,
         flags&E17_POWER?e17_power(&rolling):0,flags&E17_NEXT?next_mj:0};

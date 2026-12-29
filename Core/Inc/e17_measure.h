@@ -216,6 +216,25 @@ static inline void e17_push(E17Rolling *w,uint32_t edge,const E16Measure *m,bool
 static inline bool e32_power_protection_valid(const E17Rolling *w){
     return w->duration&&w->ready&&!w->bad&&!w->overflow&&!w->uncertain;
 }
+/* E40 diagnostic-only reasons, transmitted in unused high bits of op26.
+ * Do not use these classifications as protection inputs. */
+enum {E40_VALID,E40_CONTEXT,E40_WARMUP,E40_BAD_SAMPLE,E40_OVERFLOW,
+      E40_EPOCH,E40_COUNT,E40_NEGATIVE,E40_EMPTY};
+static inline uint32_t e40_power_reason(bool context,const E17Rolling *w,bool lamp){
+    if(!context||!w->duration)return E40_CONTEXT;
+    if(!w->ready)return E40_WARMUP;
+    if(w->overflow)return E40_OVERFLOW;
+    if(lamp?w->lamp_bad:w->bad)return E40_BAD_SAMPLE;
+    return E40_VALID;
+}
+static inline uint32_t e40_iv_reason(const E17Integral *a,uint32_t n,bool same){
+    if(!same)return E40_EPOCH;
+    if(n!=a->n)return E40_COUNT;
+    if(!a->n)return E40_EMPTY;
+    if(a->bad)return E40_BAD_SAMPLE;
+    if(a->sum<0)return E40_NEGATIVE;
+    return E40_VALID;
+}
 static inline uint32_t e17_power(const E17Rolling *w){
     if(!w->duration||!w->ready||w->bad||w->overflow)return 0;
     /* mJ / (scans / 500000) -> 0.1 W */

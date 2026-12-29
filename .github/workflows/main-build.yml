@@ -133,6 +133,10 @@ jobs:
 
       - name: E39 contract and report regression
         run: python3 tests/test_e39_contract.py
+      - name: E40 measurement validity reasons
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -I Core/Inc tests/test_e40_reasons.c -o "$RUNNER_TEMP/test-e40"
+          "$RUNNER_TEMP/test-e40"
 
       - name: Install pinned Arm GNU Toolchain
         shell: bash
