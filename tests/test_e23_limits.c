@@ -38,6 +38,8 @@ int main(void){
     assert(e23_pred_power(V(1000),100).value==10); /* 1 J at 1 Hz => 1 W */
     assert(e23_pred_power(V(72000),500).value==3600);
     assert(e23_pred_power(V(1),5).value==1);
+    assert(e23_pred_power(V(1000),29999).valid&&e23_pred_power(V(1000),29999).value==3000);
+    assert(!e23_pred_power(V(1000),30000).valid);
     assert(!e23_pred_power(NA,100).valid&&!e23_pred_power(V(1),0).valid);
     c.max_energy_mj=0;assert(!e23_config_valid(&c));
     c.energy_action=E23_OFF;assert(e23_config_valid(&c));

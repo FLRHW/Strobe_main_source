@@ -18,6 +18,7 @@
 #include "e16_measure.h"
 #include "e17_measure.h"
 #include "e41_tail.h"
+#include "e43_retime.h"
 #include "e29_collector.h"
 #include "e09_live.h"
 #include "strobe_request.h"
@@ -134,6 +135,7 @@ static void late_note(uint32_t stage,uint32_t ht,uint32_t tc,uint32_t elapsed,ui
     late_cycles=elapsed;late_entry_lag=lag;late_comm_cycles=last_comm_cycles;late_comm_stage=last_comm_stage;
 }
 static volatile uint32_t outen,finished,high_arr,low_arr,rise_stamp;
+static volatile uint32_t natural_low,low_retimed,retime_id;
 static uint16_t col_upper;
 static bool col_ready;
 static volatile uint32_t col_result,col_gate_cycle,col_gate_open,col_stop;
@@ -246,7 +248,7 @@ void ADC1_2_IRQHandler(void){
         }
     }
     if(warn){ADC2->IER&=~ADC_IER_AWD1IE;ADC2->ISR=ADC_ISR_AWD1;return;}
-    outen=0;col_gate_off();
+    outen=0;natural_low=0;col_gate_off();
     if(limit_store.settings.policy&4u)col_stop_now();
     else if(stop_requested){TIM2->CR1=0;finished=1;}
     else{
@@ -281,8 +283,9 @@ void sync_tim2_irq(void)
         LL_GPIO_ResetOutputPin(LAMP_EN_GPIO_Port,LAMP_EN_Pin);
         hi=DWT->CYCCNT;phi=TIM3->CNT;count=(uint16_t)TIM4->CNT;check=TIM3->CNT;
         outen=0;LL_TIM_SetAutoReload(TIM2,low_arr);
+        natural_low=1;low_retimed=0;retime_id=0;
     } else {
-        rising=1;
+        rising=1;natural_low=0;
         /* Commit a complete staged tuple only before a new high interval.
          * The previous low interval has already finished. No forced UPDATE. */
         uint32_t commit=pending_plan;
@@ -299,11 +302,13 @@ void sync_tim2_irq(void)
     if(rising){
         if(period_valid){
             period_ticks_last=hi-rise_stamp;ext(period_ticks_last,&edge.period_min,&edge.period_max);
-            uint32_t d=e08_distance(period_ticks_last,required_period);
-            ++timing.period_checked;if(d>timing.max_period_error)timing.max_period_error=d;
-            if(d>SYNC_PERIOD)++timing.period_bad;
+            if(!low_retimed){
+                uint32_t d=e08_distance(period_ticks_last,required_period);
+                ++timing.period_checked;if(d>timing.max_period_error)timing.max_period_error=d;
+                if(d>SYNC_PERIOD)++timing.period_bad;
+            }
         }
-        period_valid=1;required_period=SYNC_TIMER_DIV*(high_arr+low_arr+2u);
+        low_retimed=0;period_valid=1;required_period=SYNC_TIMER_DIV*(high_arr+low_arr+2u);
         required_width=SYNC_TIMER_DIV*(high_arr+1u);
     }else{
         width_ticks_last=hi-rise_stamp;
@@ -723,9 +728,37 @@ static __attribute__((optimize("O2"),noinline)) void work_block(uint32_t base)
     if(old_n!=rolling.n||old_ready!=rolling.ready)limit_power();
     limit_next_energy();
 }
+/* Reschedule only a natural, already-low interval. A pending timer IRQ
+ * retains precedence. Explicit inhibit/collector cutoff/fault states are
+ * never eligible. New parameters still commit at the next actual rising
+ * edge. A changed transition period is measured but excluded from the
+ * steady-state timing-error accumulator. */
+static void retime_service(void){
+    if(!pending_plan||!natural_low||outen||stop_requested||fault||
+       ctl.state!=E10_RUNNING||retime_id==staged_id)return;
+    uint32_t mask=__get_PRIMASK();__disable_irq();
+    if(pending_plan&&natural_low&&!outen&&!stop_requested&&!fault&&
+       ctl.state==E10_RUNNING&&retime_id!=staged_id&&
+       (TIM2->CR1&TIM_CR1_CEN)&&!(GPIOA->IDR&LAMP_EN_Pin)){
+        uint32_t old_period=high_arr+low_arr;
+        uint32_t next_period=staged_high+staged_low;
+        if(old_period!=next_period||low_retimed){
+            TIM2->CR1&=~TIM_CR1_CEN;
+            /* If UPDATE won the race, leave ARR/flag intact for the ISR. */
+            if(!(TIM2->SR&TIM_SR_UIF)){
+                uint32_t arr=e43_low_arr(high_arr,staged_high,staged_low,TIM2->CNT);
+                if(arr!=TIM2->ARR){TIM2->ARR=arr;low_retimed=1;}
+                retime_id=staged_id;
+            }
+            TIM2->CR1|=TIM_CR1_CEN;
+        }else retime_id=staged_id;
+    }
+    __set_PRIMASK(mask);
+}
 /* Publish configured ACK only once the timer ISR has activated the staged
  * plan, or after confirming a metadata-only transaction leaves it unchanged. */
 static __attribute__((optimize("O2"))) void apply_service(void){
+    retime_service();
     if(!shadow.pending || pending_plan || applied_id!=shadow.pending)return;
     E07Tuple t={shadow.original[0],shadow.original[1],shadow.original[2],shadow.original[3]};
     uint32_t tuple[4]={e07_limited(t),t.f,t.v,t.c};
@@ -758,7 +791,7 @@ static __attribute__((optimize("Os"))) void settings_receive(SWFrame *f){
         shadow=next;++timing.accepted;
         if(ctl.state==E10_INHIBITED||ctl.state==E10_WAIT){
             high_arr=p.high;low_arr=p.low;pending_plan=0;applied_id=staged_id=shadow.pending;
-        }else if(applied_id&&high_arr==p.high&&low_arr==p.low){
+        }else if(applied_id&&high_arr==p.high&&low_arr==p.low&&!low_retimed){
             pending_plan=0;applied_id=staged_id=shadow.pending;
         }else{
             staged_high=p.high;staged_low=p.low;staged_id=shadow.pending;
@@ -1461,7 +1494,7 @@ static void run(void){
             TIM2->CR1=0;TIM2->ARR=low_arr;TIM2->CNT=low_arr;TIM2->SR=0;
             residual=(E17History){0};display_next.present=false;++e17_history_epoch;
             e25_epoch(&limits,limit_store.settings);
-            stop_requested=finished=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
+            stop_requested=finished=0;natural_low=low_retimed=retime_id=0;period_valid=0;width_ticks_last=period_ticks_last=0;next_cap=0;
             ctl.state=E10_RUNNING;++timing.changes;pulse_start();
         }
         /* ADC progress plus completed foreground communication constitutes

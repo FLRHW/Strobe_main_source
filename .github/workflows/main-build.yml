@@ -148,6 +148,11 @@ jobs:
           gcc -O2 -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e41_tail.c -o "$RUNNER_TEMP/test-e41"
           "$RUNNER_TEMP/test-e41"
 
+      - name: E43 live frequency transition arithmetic
+        run: |
+          gcc -O2 -std=c11 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -I Core/Inc tests/test_e43_retime.c -o "$RUNNER_TEMP/test-e43"
+          "$RUNNER_TEMP/test-e43"
+
       - name: Install pinned Arm GNU Toolchain
         shell: bash
         run: |
@@ -217,3 +222,4 @@ jobs:
         run: |
           git diff --exit-code
           test -z "$(git ls-files Debug Release)"
+

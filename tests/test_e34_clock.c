@@ -11,7 +11,7 @@ int main(void)
     assert(SYNC_PERIOD==340u && SYNC_BLOCK_CYCLES==87040u);
     /* Sweep the full admitted frequency range, including extreme duty and
        odd microsecond widths. Compare hardware ARR periods independently. */
-    for(uint32_t f=5;f<=20000;f++){
+    for(uint32_t f=5;f<=29999;f++){
         uint32_t max=50u*(1000000u/f);
         if(max>800000u)max=800000u;
         const uint32_t widths[]={10,11,max-1,max};

@@ -34,6 +34,9 @@ int main(void){
     sw_request_report(&c,p);assert(sw_get16(p+108)==60000&&(p[23]&192u)==192u);
     sw_put16(f.p+16,1);assert(sw_request(&c,7,&f)==SR_REJECT&&c.configured[3]==60000);
     sw_put32(f.p,2);sw_put16(f.p+16,60001);assert(sw_request(&c,7,&f)==SR_REJECT);
+    SWRequest upper=SW_REQUEST_INITIAL;
+    f=settings(9,7,1,1650,29999,600);assert(sw_request(&upper,7,&f)==SR_STAGE);
+    f=settings(9,7,2,10,30000,600);assert(sw_request(&upper,7,&f)==SR_REJECT);
     SWEstimate e=sw_estimate(1,1000,0,100);assert(e.energy_valid&&e.power_valid&&e.energy_mJ==500&&e.power_mW==500);
     e=sw_estimate(60000,1000,0,20000);assert(e.energy_valid&&e.energy_mJ==30000000u&&!e.power_valid);
     e=sw_estimate(400,600,500,100);assert(e.energy_mJ==22000u&&e.power_mW==22000u);

@@ -13,6 +13,8 @@ static void send(uint8_t type,uint8_t *p){
 }
 int main(void){
     uint8_t p[SW_MAX_PAYLOAD]={0};
+    sw_put32(p,1);sw_put32(p+8,1650);sw_put16(p+12,29999);sw_put16(p+14,600);sw_put16(p+16,400);
+    assert(sw_settings_valid(p));sw_put16(p+12,30000);assert(!sw_settings_valid(p));memset(p,0,sizeof p);
     link_receive_reset(&state);tx_hash=LINK_HASH_INIT;
     link_marker(p,LINK_BEGIN,4);
     assert(link_marker_valid(p,LINK_BEGIN,4)&&!link_marker_valid(p,LINK_END,4));

@@ -23,7 +23,7 @@ static inline int sync_plan(uint32_t chz,uint32_t us,SyncPlan *p)
 {
     /* Existing dev2 static limits and integer cap, including the 400 ns timer compensation (17 ticks).
        Reject rather than change the supplied experiment profile. */
-    if(chz<5u || chz>20000u || us<10u || us>800000u ||
+    if(chz<5u || chz>29999u || us<10u || us>800000u ||
        us>50u*(1000000u/chz)) return 0;
     uint32_t h=(SYNC_TIMER_HZ/500000u)*us/2u+SYNC_TIMER_HZ/2500000u;
     uint32_t l=(SYNC_TIMER_HZ*100u)/chz-h;
