@@ -1,3 +1,7 @@
+## 2026-12-31 — Main E43 CI passed
+
+GitHub Actions run 52994915179 completed successfully on 9fae578391fc7eb265f793b692deb2703d3e5504, including all native regressions, E43 live-frequency transition arithmetic, STM32 compile/link, memory checks and linked-symbol/stack inventory. HMI and GUI CI also passed. CI repairs only, no firmware source changes or new hardware retesting required. E43 targeted logic-only hardware acceptance already completed; no new energized validation implied.
+
 ## 2026-12-31 — E43 second native CI repair
 
 The first repair passed Native regression tests on CI; Main next stopped at E30’s register mock because the newly used natural_low state was missing. Added the mock state and assertion that collector cutoff clears retime eligibility. Ran the complete Main workflow native command sequence locally with the E43 firmware and unchanged dependencies (ASan/UBSan, local leak detection disabled due to sandbox ptrace restriction); all native steps passed through E43 retime arithmetic. HMI rerun completed successfully including ARM compile/link. Main full CI rerun pending. Test and documentation only; firmware unchanged.
