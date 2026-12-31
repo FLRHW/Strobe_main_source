@@ -7,7 +7,9 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 source = (root / "Core/Src/main.c").read_text()
 start = source.index('static __attribute__((optimize("O2"),noinline)) void work_block(')
-stop = source.index("/* Publish configured ACK", start)
+# The function ends at its first unindented closing brace. Do not pull
+# subsequent hardware-dependent helpers into the native replay harness.
+stop = source.index("\n}\n", start) + 2
 body = source[start:stop]
 
 harness = r'''

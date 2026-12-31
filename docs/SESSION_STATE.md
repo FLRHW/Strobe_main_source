@@ -1,3 +1,7 @@
+## 2026-12-31 — E43 CI regression maintenance
+
+Main native regression failed because the E04B replay extracted the newly adjacent hardware-dependent retime_service as well as work_block. Scope extraction to work_block’s unindented closing brace, preserving the actual per-scan replay. Corrected replay passed locally (ASan/UBSan, leak detection disabled only in the local sandbox). GUI CI passed; Main and HMI original CI runs stopped before target compiler execution. Full rerun pending. Only test infrastructure and this record changed; no compiled firmware sources or firmware versions changed, so no reflash or hardware regression repetition is required by this commit. Prior logic-only hardware observations stand.
+
 ## E43 — frequency-transition hardware observation
 
 Owner reports that changing frequency takes effect immediately, following the requested HV-isolated 0.05 Hz to 1 Hz qualitative check. The previous approximately 20-second wait was not observed. Accept the user-visible response improvement qualitatively; precise transition interval and edge timing were not independently measured. Combined with the PASS for profiles 9 and 10 at 299.99 Hz, the targeted E43 logic-only hardware checks are complete. Full CI jobs remain queued at the latest check; energized operation and protection behavior remain separately unvalidated on E43. Documentation only, no firmware change or reflash required.
