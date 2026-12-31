@@ -1,3 +1,7 @@
+## 2026-12-31 — E43 second native CI repair
+
+The first repair passed Native regression tests on CI; Main next stopped at E30’s register mock because the newly used natural_low state was missing. Added the mock state and assertion that collector cutoff clears retime eligibility. Ran the complete Main workflow native command sequence locally with the E43 firmware and unchanged dependencies (ASan/UBSan, local leak detection disabled due to sandbox ptrace restriction); all native steps passed through E43 retime arithmetic. HMI rerun completed successfully including ARM compile/link. Main full CI rerun pending. Test and documentation only; firmware unchanged.
+
 ## 2026-12-31 — E43 CI regression maintenance
 
 Main native regression failed because the E04B replay extracted the newly adjacent hardware-dependent retime_service as well as work_block. Scope extraction to work_block’s unindented closing brace, preserving the actual per-scan replay. Corrected replay passed locally (ASan/UBSan, leak detection disabled only in the local sandbox). GUI CI passed; Main and HMI original CI runs stopped before target compiler execution. Full rerun pending. Only test infrastructure and this record changed; no compiled firmware sources or firmware versions changed, so no reflash or hardware regression repetition is required by this commit. Prior logic-only hardware observations stand.

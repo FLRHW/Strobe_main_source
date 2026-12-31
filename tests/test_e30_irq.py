@@ -30,7 +30,7 @@ static struct {uint32_t IDR;} gpio;
 #define DWT (&dwt)
 #define GPIOA (&gpio)
 static struct {E25Settings settings;} limit_store;
-static uint32_t outen,col_gate_open,col_result,col_gate_cycle,stop_requested,finished;
+static uint32_t outen,col_gate_open,col_result,col_gate_cycle,stop_requested,finished,natural_low;
 static uint32_t high_arr,low_arr,rise_stamp,width_ticks_last,pin_bad,pin_lo_seen;
 static uint16_t col_gate_scan,col_trip_raw,col_upper,dma[SYNC_WORDS];
 static unsigned falls,stop_calls;
@@ -45,7 +45,7 @@ static void setup(uint32_t policy){
     limit_store.settings=(E25Settings){0,0,policy,10,100};
     outen=col_gate_open=adc.ISR=adc.IER=gpio.IDR=tim2.CR1=1;
     col_result=COL_INVALID; col_gate_cycle=0; dwt.CYCCNT=1000;
-    stop_requested=finished=falls=stop_calls=pin_bad=pin_lo_seen=tim2.SR=0;
+    stop_requested=finished=falls=stop_calls=pin_bad=pin_lo_seen=tim2.SR=natural_low=0;
     high_arr=1000;low_arr=5000;tim2.ARR=high_arr;rise_stamp=0;
     tim4.CNT=101;col_gate_scan=100;dma2.CNDTR=SYNC_WORDS-3*101;
     col_upper=10;col_trip_raw=UINT16_MAX;dma[302]=12;
@@ -68,7 +68,8 @@ int main(void){
     assert(!adc.IER&&col_gate_open);
     /* Subsequent end-of-pulse evaluation must preserve latched trip. */
     adc.ISR=0;col_complete();assert(col_result==COL_TRIP&&!stop_calls&&!col_gate_open);
-    setup(0);ADC1_2_IRQHandler();
+    setup(0);natural_low=1;ADC1_2_IRQHandler();
+    assert(!natural_low); /* a collector-shortened low interval cannot be retimed */
     assert(col_result==COL_TRIP&&col_trip_raw==12&&!outen&&!gpio.IDR&&falls==1&&!stop_calls&&tim2.ARR==6001&&tim2.CR1);
     setup(4);ADC1_2_IRQHandler();
     assert(col_result==COL_TRIP&&col_trip_raw==12&&!outen&&falls==1&&stop_calls==1&&!tim2.CR1&&finished);
